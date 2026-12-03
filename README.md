@@ -1,0 +1,104 @@
+# Intelligent Document Q&A System
+
+A RAG app: upload PDF, DOCX, and TXT files, then ask natural-language questions and get answers with source citations.
+
+**Stack:** FastAPI, sentence-transformers (`all-MiniLM-L6-v2`, local CPU), ChromaDB, Groq (`llama-3.3-70b-versatile or openai/gpt-oss-20b`), React (Vite)
+
+## Project Structure
+
+```
+doc-qa-system/
+├── backend/
+│   ├── main.py            # FastAPI endpoints
+│   ├── rag_engine.py      # extraction, chunking, embeddings, ChromaDB, Groq
+│   ├── requirements.txt
+│   └── .env.example
+├── frontend/
+│   ├── package.json
+│   ├── vite.config.js
+│   ├── index.html
+│   └── src/ (main.jsx, App.jsx, App.css)
+├── generate_zip.py
+├── .gitignore
+└── README.md
+```
+
+## Prerequisites
+
+- Python 3.10+
+- Node.js 18+
+- A free Groq API key: https://console.groq.com/keys
+
+## Run Locally
+
+### 1. Backend
+
+```bash
+cd backend
+python -m venv venv
+source venv/bin/activate          # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env              # Windows: copy .env.example .env
+```
+
+Open `backend/.env` and set your `GROQ_API_KEY`, then start the server:
+
+```bash
+uvicorn main:app --reload --port 8000
+```
+
+The first start downloads the embedding model (~90 MB). API docs: http://localhost:8000/docs
+
+### 2. Frontend (new terminal)
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open http://localhost:5173
+
+## Usage
+
+1. Drag and drop (or click to select) one or more `.pdf`, `.docx`, or `.txt` files in the sidebar.
+2. Wait for "Indexed N file(s)". The files appear in the document list.
+3. Ask a question in the chat. Answers include badges for the source files used.
+4. Delete a document with the ✕ button. Re-uploading a filename replaces the old version.
+
+## API Reference
+
+| Method | Endpoint                | Description                                          |
+|--------|-------------------------|------------------------------------------------------|
+| POST   | `/upload`               | Multipart upload (`files`), indexes each file        |
+| GET    | `/documents`            | List indexed files with chunk counts                 |
+| DELETE | `/documents/{filename}` | Remove a file and all its chunks                     |
+| POST   | `/ask`                  | `{"question": "...", "top_k": 4}` returns answer + sources |
+
+## Configuration (`backend/.env`)
+
+| Variable        | Default                   | Purpose                       |
+|-----------------|---------------------------|-------------------------------|
+| `GROQ_API_KEY`  | none (required)           | Groq credentials              |
+| `GROQ_MODEL`    | `openai/gpt-oss-20b`      | LLM used for answers          |
+| `CHUNK_SIZE`    | `1000`                    | Characters per chunk          |
+| `CHUNK_OVERLAP` | `200`                     | Overlap between chunks        |
+| `TOP_K`         | `4`                       | Chunks retrieved per question |
+
+Frontend: set `VITE_API_URL` in `frontend/.env` if the backend is not at `http://localhost:8000`.
+
+## Troubleshooting
+
+- **"Cannot reach backend"**: confirm uvicorn is running on port 8000 and the frontend on port 5173 (CORS allow-list).
+- **"GROQ_API_KEY is not set"**: check that `backend/.env` exists (not just `.env.example`) and restart uvicorn.
+- **502 / rate limit errors**: you hit the Groq free-tier limit. Wait and retry, or lower `TOP_K`.
+- **"No extractable text"**: scanned or image-only PDFs are not supported (no OCR).
+- **Reset the index**: stop the server and delete `backend/chroma_db/`.
+
+## Limitations (prototype)
+
+- No authentication or multi-user separation.
+- No OCR for scanned documents.
+- Single-turn Q&A: each question is answered independently, with no chat memory.
+- Documents are identified by filename only.
+
