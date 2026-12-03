@@ -4,8 +4,11 @@ Core RAG utilities: text extraction, chunking, embeddings, vector store, LLM que
 """
 
 import io
+import math
 import os
-from typing import Dict, List
+import re
+from dataclasses import dataclass
+from typing import Dict, List, Optional
 
 import chromadb
 from chromadb.config import Settings
@@ -13,9 +16,15 @@ from docx import Document
 from dotenv import load_dotenv
 from groq import Groq
 from pypdf import PdfReader
-from sentence_transformers import SentenceTransformer
+from rank_bm25 import BM25Okapi
+from sentence_transformers import CrossEncoder, SentenceTransformer
 
 load_dotenv()
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes")
+
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -29,6 +38,17 @@ CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", 1000))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", 200))
 TOP_K = int(os.getenv("TOP_K", 4))
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+RETRIEVAL_MODE = os.getenv("RETRIEVAL_MODE", "hybrid")
+VECTOR_CANDIDATES = int(os.getenv("VECTOR_CANDIDATES", 20))
+BM25_CANDIDATES = int(os.getenv("BM25_CANDIDATES", 20))
+VECTOR_WEIGHT = float(os.getenv("VECTOR_WEIGHT", 1.0))
+BM25_WEIGHT = float(os.getenv("BM25_WEIGHT", 1.0))
+RRF_K = int(os.getenv("RRF_K", 60))
+RERANK_ENABLED = _env_bool("RERANK_ENABLED", True)
+RERANK_MODEL = os.getenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+MIN_SCORE = float(os.getenv("MIN_SCORE", 0.0))
+NEIGHBOR_WINDOW = int(os.getenv("NEIGHBOR_WINDOW", 1))
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt"}
 
@@ -199,7 +219,12 @@ def process_and_index(filename: str, file_bytes: bytes) -> Dict:
 
     embeddings = embed_texts(chunks)
     ids = [f"{filename}::{i}" for i in range(len(chunks))]
-    metadatas = [{"source": filename, "chunk_index": i} for i in range(len(chunks))]
+    
+    file_type = os.path.splitext(filename)[1].lower().lstrip(".")
+    metadatas = [
+        {"source": filename, "chunk_index": i, "file_type": file_type}
+        for i in range(len(chunks))
+    ]
 
     # Add in batches to stay under Chroma's max batch size
     batch = 500
@@ -211,6 +236,7 @@ def process_and_index(filename: str, file_bytes: bytes) -> Dict:
             embeddings=embeddings[start:end],
             metadatas=metadatas[start:end],
         )
+    _invalidate_bm25()
     return {"filename": filename, "chunks": len(chunks)}
 
 
@@ -230,7 +256,225 @@ def delete_document(filename: str) -> int:
     n = len(existing["ids"])
     if n:
         collection.delete(where={"source": filename})
+        _invalidate_bm25()
     return n
+
+
+# ---------------------------------------------------------------------------
+# Retrieval parameters
+# ---------------------------------------------------------------------------
+@dataclass
+class RetrievalParams:
+    top_k: int = TOP_K
+    mode: str = RETRIEVAL_MODE            # hybrid | vector | bm25
+    rerank: bool = RERANK_ENABLED
+    vector_candidates: int = VECTOR_CANDIDATES
+    bm25_candidates: int = BM25_CANDIDATES
+    vector_weight: float = VECTOR_WEIGHT
+    bm25_weight: float = BM25_WEIGHT
+    min_score: float = MIN_SCORE
+    neighbor_window: int = NEIGHBOR_WINDOW
+    sources: Optional[List[str]] = None       # metadata filter: filenames
+    file_types: Optional[List[str]] = None    # metadata filter: pdf/docx/txt
+
+
+def _norm_types(types: List[str]) -> List[str]:
+    return [t.lower().lstrip(".") for t in types]
+
+
+def _build_where(p: RetrievalParams) -> Optional[Dict]:
+    """Chroma metadata filter for vector search."""
+    conds = []
+    if p.sources:
+        conds.append({"source": {"$in": p.sources}})
+    if p.file_types:
+        conds.append({"file_type": {"$in": _norm_types(p.file_types)}})
+    if not conds:
+        return None
+    return conds[0] if len(conds) == 1 else {"$and": conds}
+
+
+def _matches(meta: Dict, p: RetrievalParams) -> bool:
+    """Same metadata filter applied in Python for BM25."""
+    if p.sources and meta.get("source") not in p.sources:
+        return False
+    if p.file_types and meta.get("file_type") not in _norm_types(p.file_types):
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# BM25 (keyword) index, cached and rebuilt after any index change
+# ---------------------------------------------------------------------------
+_bm25 = None
+_TOKEN_RE = re.compile(r"\w+")
+
+
+def _tokenize(text: str) -> List[str]:
+    return _TOKEN_RE.findall(text.lower())
+
+
+def _invalidate_bm25() -> None:
+    global _bm25
+    _bm25 = None
+
+
+def _get_bm25():
+    global _bm25
+    if _bm25 is None:
+        data = get_collection().get(include=["documents", "metadatas"])
+        docs = data["documents"] or []
+        if not docs:
+            return None
+        _bm25 = {
+            "ids": data["ids"],
+            "docs": docs,
+            "metas": data["metadatas"],
+            "index": BM25Okapi([_tokenize(d) for d in docs]),
+        }
+    return _bm25
+
+
+def _bm25_search(query: str, p: RetrievalParams) -> List[Dict]:
+    idx = _get_bm25()
+    if not idx:
+        return []
+    scores = idx["index"].get_scores(_tokenize(query))
+    ranked = sorted(
+        (i for i in range(len(scores)) if scores[i] > 0 and _matches(idx["metas"][i], p)),
+        key=lambda i: scores[i],
+        reverse=True,
+    )[: p.bm25_candidates]
+    return [{"id": idx["ids"][i], "text": idx["docs"][i], "meta": idx["metas"][i]} for i in ranked]
+
+
+def _vector_search(query: str, p: RetrievalParams) -> List[Dict]:
+    col = get_collection()
+    total = col.count()
+    if total == 0:
+        return []
+    kwargs = dict(
+        query_embeddings=embed_texts([query]),
+        n_results=min(p.vector_candidates, total),
+        include=["documents", "metadatas"],
+    )
+    where = _build_where(p)
+    if where:
+        kwargs["where"] = where
+    res = col.query(**kwargs)
+    return [
+        {"id": i, "text": d, "meta": m}
+        for i, d, m in zip(res["ids"][0], res["documents"][0], res["metadatas"][0])
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Hybrid fusion (weighted Reciprocal Rank Fusion) + cross-encoder reranking
+# ---------------------------------------------------------------------------
+def _rrf_fuse(rankings: List[tuple]) -> List[Dict]:
+    """rankings: [(weight, [candidate, ...]), ...] -> fused, score-sorted list."""
+    fused: Dict[str, float] = {}
+    by_id: Dict[str, Dict] = {}
+    for weight, cands in rankings:
+        for rank, c in enumerate(cands):
+            by_id[c["id"]] = c
+            fused[c["id"]] = fused.get(c["id"], 0.0) + weight / (RRF_K + rank + 1)
+    order = sorted(fused, key=fused.get, reverse=True)
+    return [{**by_id[i], "score": fused[i]} for i in order]
+
+
+_reranker = None
+
+
+def get_reranker() -> CrossEncoder:
+    global _reranker
+    if _reranker is None:
+        _reranker = CrossEncoder(RERANK_MODEL, device="cpu")
+    return _reranker
+
+
+def _rerank(query: str, cands: List[Dict]) -> List[Dict]:
+    """Score (query, chunk) pairs with the cross-encoder; scores mapped to 0-1."""
+    if not cands:
+        return cands
+    raw = get_reranker().predict(
+        [(query, c["text"]) for c in cands], show_progress_bar=False
+    )
+    for c, s in zip(cands, raw):
+        s = max(min(float(s), 50.0), -50.0)
+        c["score"] = 1.0 / (1.0 + math.exp(-s))
+    return sorted(cands, key=lambda c: c["score"], reverse=True)
+
+
+# ---------------------------------------------------------------------------
+# Context-aware retrieval: query rewriting + neighbor chunk expansion
+# ---------------------------------------------------------------------------
+def _groq_client() -> Groq:
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key or api_key.startswith("your_"):
+        raise RuntimeError("GROQ_API_KEY is not set. Add it to backend/.env.")
+    return Groq(api_key=api_key)
+
+
+def rewrite_question(question: str, history: Optional[List[Dict]]) -> str:
+    """Turn a follow-up into a standalone search query using recent chat turns."""
+    if not history:
+        return question
+    convo = "\n".join(f"{h['role']}: {h['content'][:500]}" for h in history[-6:])
+    resp = _groq_client().chat.completions.create(
+        model=GROQ_MODEL,
+        temperature=0,
+        max_tokens=100,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Rewrite the user's latest question as a standalone search query, "
+                    "resolving pronouns and references using the conversation. "
+                    "Return only the rewritten query."
+                ),
+            },
+            {"role": "user", "content": f"Conversation:\n{convo}\n\nLatest question: {question}"},
+        ],
+    )
+    return (resp.choices[0].message.content or "").strip() or question
+
+
+def _expand_neighbors(chunks: List[Dict], window: int) -> List[Dict]:
+    """Add adjacent chunks (same source) around each hit; return in reading order."""
+    if window <= 0:
+        return chunks
+    have = {c["id"]: c for c in chunks}
+    wanted = set()
+    for c in chunks:
+        src, idx = c["meta"]["source"], c["meta"]["chunk_index"]
+        wanted.update(f"{src}::{j}" for j in range(max(0, idx - window), idx + window + 1))
+    missing = [i for i in wanted if i not in have]
+    if missing:
+        got = get_collection().get(ids=missing, include=["documents", "metadatas"])
+        for i, d, m in zip(got["ids"], got["documents"], got["metadatas"]):
+            have[i] = {"id": i, "text": d, "meta": m, "score": None}
+    return sorted(have.values(), key=lambda c: (c["meta"]["source"], c["meta"]["chunk_index"]))
+
+
+def retrieve(question: str, p: RetrievalParams, history: Optional[List[Dict]] = None) -> Dict:
+    """Full pipeline: rewrite -> vector/BM25 -> fusion -> rerank -> filter -> expand."""
+    search_q = rewrite_question(question, history)
+
+    vec = _vector_search(search_q, p) if p.mode in ("hybrid", "vector") else []
+    kw = _bm25_search(search_q, p) if p.mode in ("hybrid", "bm25") else []
+    cands = _rrf_fuse([(p.vector_weight, vec), (p.bm25_weight, kw)])
+
+    if p.rerank:
+        cands = _rerank(search_q, cands)
+        cands = [c for c in cands if c["score"] >= p.min_score]
+
+    top = cands[: p.top_k]
+    return {
+        "search_query": search_q,
+        "top": top,
+        "context": _expand_neighbors(top, p.neighbor_window),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -243,47 +487,58 @@ SYSTEM_PROMPT = (
     "uploaded documents. Be concise, and mention source filenames when relevant."
 )
 
+NOT_FOUND = "I could not find relevant information in the uploaded documents."
 
-def query_documents(question: str, top_k: int = TOP_K) -> Dict:
-    """Retrieve relevant chunks and ask Groq. Returns {'answer', 'sources'}."""
-    api_key = os.getenv("GROQ_API_KEY")
-    if not api_key or api_key.startswith("your_"):
-        raise RuntimeError("GROQ_API_KEY is not set. Add it to backend/.env.")
 
-    collection = get_collection()
-    total = collection.count()
-    if total == 0:
-        return {"answer": "No documents indexed yet. Upload a file first.", "sources": []}
+def query_documents(
+    question: str,
+    params: Optional[RetrievalParams] = None,
+    history: Optional[List[Dict]] = None,
+) -> Dict:
+    """Retrieve relevant chunks and ask Groq. Returns answer, sources, retrieved chunks."""
+    p = params or RetrievalParams()
+    client = _groq_client()
 
-    results = collection.query(
-        query_embeddings=embed_texts([question]),
-        n_results=min(top_k, total),
-        include=["documents", "metadatas"],
-    )
-    docs = results["documents"][0]
-    metas = results["metadatas"][0]
+    if get_collection().count() == 0:
+        return {"answer": "No documents indexed yet. Upload a file first.",
+                "sources": [], "retrieved": [], "search_query": question}
 
-    # Build labeled context and a de-duplicated, order-preserving source list
+    r = retrieve(question, p, history)
+    retrieved = [
+        {
+            "source": c["meta"]["source"],
+            "chunk_index": c["meta"]["chunk_index"],
+            "score": round(c["score"], 4) if c.get("score") is not None else None,
+            "text": c["text"],
+        }
+        for c in r["top"]
+    ]
+    if not r["top"]:
+        return {"answer": NOT_FOUND, "sources": [], "retrieved": [],
+                "search_query": r["search_query"]}
+
     context = "\n\n".join(
-        f"[Source: {m['source']}]\n{d}" for d, m in zip(docs, metas)
+        f"[Source: {c['meta']['source']} | chunk {c['meta']['chunk_index']}]\n{c['text']}"
+        for c in r["context"]
     )
-    sources = list(dict.fromkeys(m["source"] for m in metas))
+    sources = list(dict.fromkeys(c["meta"]["source"] for c in r["top"]))
 
-    client = Groq(api_key=api_key)
     completion = client.chat.completions.create(
         model=GROQ_MODEL,
         temperature=0.2,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"Context:\n{context}\n\nQuestion: {question}",
-            },
+            {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {question}"},
         ],
     )
-    return {"answer": completion.choices[0].message.content.strip(), "sources": sources}
-
-
+    return {
+        "answer": completion.choices[0].message.content.strip(),
+        "sources": sources,
+        "retrieved": retrieved,
+        "search_query": r["search_query"],
+    }
+    
+    
 # ---------------------------------------------------------------------------
 # Quick manual test:  python rag_engine.py
 # ---------------------------------------------------------------------------
