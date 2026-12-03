@@ -77,13 +77,22 @@ Open http://localhost:5173
 
 ## Configuration (`backend/.env`)
 
-| Variable        | Default                   | Purpose                       |
-|-----------------|---------------------------|-------------------------------|
-| `GROQ_API_KEY`  | none (required)           | Groq credentials              |
-| `GROQ_MODEL`    | `openai/gpt-oss-20b`      | LLM used for answers          |
-| `CHUNK_SIZE`    | `1000`                    | Characters per chunk          |
-| `CHUNK_OVERLAP` | `200`                     | Overlap between chunks        |
-| `TOP_K`         | `4`                       | Chunks retrieved per question |
+| Variable            | Default                                   | Purpose                                        |                    
+|---------------------|-------------------------------------------|------------------------------------------------|                    
+| `GROQ_API_KEY`      | none (required)                           | Groq credentials                               |                    
+| `GROQ_MODEL`        | `openai/gpt-oss-20b`                      | LLM used for answers                           |                   
+| `CHUNK_SIZE`        | `1000`                                    | Characters per chunk                           |                    
+| `CHUNK_OVERLAP`     | `200`                                     | Overlap between chunks                         |                    
+| `TOP_K`             | `4`                                       | Chunks retrieved per question                  | 
+| `RETRIEVAL_MODE`    | `hybrid`                                  | `hybrid`, `vector`, or `bm25`                  |
+| `VECTOR_CANDIDATES` | `20`                                      | Candidates from vector search                  |
+| `BM25_CANDIDATES`   | `20`                                      | Candidates from BM25 search                    |
+| `VECTOR_WEIGHT`     | `1.0`                                     | Vector weight in rank fusion                   |
+| `BM25_WEIGHT`       | `1.0`                                     | BM25 weight in rank fusion                     |
+| `RERANK_ENABLED`    | `true`                                    | Cross-encoder reranking                        |
+| `RERANK_MODEL`      | `cross-encoder/ms-marco-MiniLM-L-6-v2`    | Reranker model                                 |
+| `MIN_SCORE`         | `0.0`                                     | Drop reranked chunks scoring below this (0-1)  |
+| `NEIGHBOR_WINDOW`   | `1`                                       | Adjacent chunks added around each hit          |
 
 Frontend: set `VITE_API_URL` in `frontend/.env` if the backend is not at `http://localhost:8000`.
 
