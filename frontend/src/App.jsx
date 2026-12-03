@@ -28,6 +28,21 @@ export default function App() {
   const fileInputRef = useRef(null);
   const chatEndRef = useRef(null);
 
+  const [settings, setSettings] = useState({
+    mode: "hybrid",
+    rerank: true,
+    top_k: 4,
+    neighbor_window: 1,
+  });
+  const [showSettings, setShowSettings] = useState(false);
+  const [selected, setSelected] = useState([]); // filenames to restrict search to
+
+  const updateSetting = (key, value) => setSettings((s) => ({ ...s, [key]: value }));
+  const toggleSelected = (filename) =>
+    setSelected((s) =>
+      s.includes(filename) ? s.filter((f) => f !== filename) : [...s, filename]
+    );
+
   // ---- Documents -----------------------------------------------------------
   const loadDocuments = useCallback(async () => {
     try {
@@ -85,6 +100,7 @@ export default function App() {
       });
       if (!res.ok) throw new Error(await readError(res));
       await loadDocuments();
+      setSelected((s) => s.filter((f) => f !== filename));      
     } catch (e) {
       setNotice({ type: "error", text: e.message });
     }
@@ -101,9 +117,15 @@ export default function App() {
 
     try {
       const res = await fetch(`${API}/ask`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question }),
+        body: JSON.stringify({
+          question,
+          ...settings,
+          sources: selected.length ? selected : null,
+          history: messages
+            .filter((m) => !m.error)
+            .slice(-6)
+            .map((m) => ({ role: m.role, content: m.text })),
+        }),
       });
       if (!res.ok) throw new Error(await readError(res));
       const data = await res.json();
@@ -111,7 +133,7 @@ export default function App() {
         ...m,
         { role: "assistant", text: data.answer, sources: data.sources },
       ]);
-    } catch (e) {
+    } catch (e) { 
       setMessages((m) => [...m, { role: "assistant", text: e.message, error: true }]);
     } finally {
       setAsking(false);
@@ -164,12 +186,75 @@ export default function App() {
         </div>
 
         {notice && <div className={`notice ${notice.type}`}>{notice.text}</div>}
+        
+        <button className="link-btn" onClick={() => setShowSettings((s) => !s)}>
+          ⚙ Retrieval settings
+        </button>
+        {showSettings && (
+          <div className="settings">
+            <label>
+              Search mode
+              <select
+                value={settings.mode}
+                onChange={(e) => updateSetting("mode", e.target.value)}
+              >
+                <option value="hybrid">Hybrid (BM25 + vector)</option>
+                <option value="vector">Vector only</option>
+                <option value="bm25">BM25 only</option>
+              </select>
+            </label>
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={settings.rerank}
+                onChange={(e) => updateSetting("rerank", e.target.checked)}
+              />
+              Cross-encoder rerank
+            </label>
+            <label>
+              Top K
+              <input
+                type="number"
+                min="1"
+                max="20"
+                value={settings.top_k}
+                onChange={(e) =>
+                  updateSetting("top_k", Math.min(20, Math.max(1, Number(e.target.value) || 1)))
+                }
+              />
+            </label>
+            <label>
+              Neighbor chunks
+              <input
+                type="number"
+                min="0"
+                max="3"
+                value={settings.neighbor_window}
+                onChange={(e) =>
+                  updateSetting(
+                    "neighbor_window",
+                    Math.min(3, Math.max(0, Number(e.target.value) || 0))
+                  )
+                }
+              />
+            </label>
+          </div>
+        )}
 
         <h2 className="section-title">Indexed documents ({documents.length})</h2>
+        <small className="hint">
+          {selected.length ? `Searching ${selected.length} selected` : "Searching all documents"}
+        </small>
         <ul className="doc-list">
           {documents.length === 0 && <li className="empty">No documents yet.</li>}
           {documents.map((d) => (
             <li key={d.filename} className="doc-item">
+              <input
+                type="checkbox"
+                title="Restrict search to this document"
+                checked={selected.includes(d.filename)}
+                onChange={() => toggleSelected(d.filename)}
+              />
               <div className="doc-info">
                 <span className="doc-name" title={d.filename}>
                   {d.filename}
