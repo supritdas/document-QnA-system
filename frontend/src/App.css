@@ -188,3 +188,39 @@ body {
   .app { flex-direction: column; }
   .sidebar { width: 100%; min-width: 0; max-height: 40%; border-right: none; border-bottom: 1px solid var(--border); }
 }
+
+
+.link-btn {
+  background: none;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.85rem;
+  text-align: left;
+  padding: 0;
+}
+
+.settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.85rem;
+}
+.settings label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.settings label.row { justify-content: flex-start; }
+.settings select,
+.settings input[type="number"] {
+  width: 120px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.hint { color: var(--muted); font-size: 0.75rem; }
+.doc-item input[type="checkbox"] { flex-shrink: 0; cursor: pointer; }
+.doc-info { flex: 1; }
