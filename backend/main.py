@@ -6,7 +6,8 @@ Run:  uvicorn main:app --reload --port 8000
 
 import os
 from contextlib import asynccontextmanager
-from typing import List
+from dataclasses import asdict
+from typing import List, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,6 +25,8 @@ MAX_FILE_MB = 20
 async def lifespan(app: FastAPI):
     rag_engine.get_embedder()
     rag_engine.get_collection()
+    if rag_engine.RERANK_ENABLED:
+        rag_engine.get_reranker()
     yield
 
 
@@ -41,14 +44,39 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 # Schemas
 # ---------------------------------------------------------------------------
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=4000)
+
+
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
-    top_k: int = Field(default=rag_engine.TOP_K, ge=1, le=10)
+    top_k: int = Field(default=rag_engine.TOP_K, ge=1, le=20)
+    mode: Literal["hybrid", "vector", "bm25"] = rag_engine.RETRIEVAL_MODE
+    rerank: bool = rag_engine.RERANK_ENABLED
+    vector_candidates: int = Field(default=rag_engine.VECTOR_CANDIDATES, ge=1, le=100)
+    bm25_candidates: int = Field(default=rag_engine.BM25_CANDIDATES, ge=1, le=100)
+    vector_weight: float = Field(default=rag_engine.VECTOR_WEIGHT, ge=0, le=10)
+    bm25_weight: float = Field(default=rag_engine.BM25_WEIGHT, ge=0, le=10)
+    min_score: float = Field(default=rag_engine.MIN_SCORE, ge=0, le=1)
+    neighbor_window: int = Field(default=rag_engine.NEIGHBOR_WINDOW, ge=0, le=3)
+    sources: Optional[List[str]] = None
+    file_types: Optional[List[str]] = None
+    history: Optional[List[ChatTurn]] = None
+
+
+class RetrievedChunk(BaseModel):
+    source: str
+    chunk_index: int
+    score: Optional[float] = None
+    text: str
 
 
 class AskResponse(BaseModel):
     answer: str
     sources: List[str]
+    retrieved: List[RetrievedChunk] = []
+    search_query: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -99,14 +127,23 @@ def delete_document(filename: str):
     return {"deleted": filename, "chunks_removed": removed}
 
 
+@app.get("/retrieval-config")
+def retrieval_config():
+    """Default retrieval parameters (from .env)."""
+    return asdict(rag_engine.RetrievalParams())
+
+
 @app.post("/ask", response_model=AskResponse)
 def ask(req: AskRequest):
-    """Answer a question using RAG over the indexed documents."""
+    """Answer a question using the advanced RAG pipeline."""
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
+    params = rag_engine.RetrievalParams(**req.model_dump(exclude={"question", "history"}))
+    history = [t.model_dump() for t in req.history] if req.history else None
     try:
-        return rag_engine.query_documents(question, top_k=req.top_k)
+        return rag_engine.query_documents(question, params, history)
     except RuntimeError as e:  # e.g. missing API key
         raise HTTPException(status_code=500, detail=str(e))
     except Exception as e:  # Groq/network/rate-limit errors
