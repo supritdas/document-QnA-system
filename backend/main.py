@@ -12,6 +12,10 @@ from typing import List, Literal, Optional
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+import evaluation
+import rag_engine
 
 import rag_engine
 
@@ -63,6 +67,7 @@ class AskRequest(BaseModel):
     sources: Optional[List[str]] = None
     file_types: Optional[List[str]] = None
     history: Optional[List[ChatTurn]] = None
+    verify: bool = False
 
 
 class RetrievedChunk(BaseModel):
@@ -77,6 +82,9 @@ class AskResponse(BaseModel):
     sources: List[str]
     retrieved: List[RetrievedChunk] = []
     search_query: Optional[str] = None
+    context_sufficient: Optional[bool] = None
+    confidence: Optional[float] = None
+    verification: Optional[dict] = None
 
 
 # ---------------------------------------------------------------------------
@@ -140,11 +148,109 @@ def ask(req: AskRequest):
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
-    params = rag_engine.RetrievalParams(**req.model_dump(exclude={"question", "history"}))
+    params = rag_engine.RetrievalParams(
+        **req.model_dump(exclude={"question", "history", "verify"})
+    )
     history = [t.model_dump() for t in req.history] if req.history else None
     try:
-        return rag_engine.query_documents(question, params, history)
+        result = rag_engine.query_documents(question, params, history)
+        if req.verify and result.get("context"):
+            try:
+                result["verification"] = evaluation.verify_answer(
+                    question, result["answer"], result["context"]
+                )
+            except Exception:
+                result["verification"] = None
+        return result
     except RuntimeError as e:  # e.g. missing API key
         raise HTTPException(status_code=500, detail=str(e))
     except Exception as e:  # Groq/network/rate-limit errors
         raise HTTPException(status_code=502, detail=f"LLM request failed: {e}")
+
+
+
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
+class EvalCase(BaseModel):
+    question: str = Field(..., min_length=1, max_length=1000)
+    expected_answer: str = Field(default="", max_length=2000)
+    expected_sources: List[str] = []
+    evidence_keywords: List[str] = []
+    answerable: bool = True
+
+    @model_validator(mode="after")
+    def needs_ground_truth(self):
+        if self.answerable and not (self.expected_sources or self.evidence_keywords):
+            raise ValueError("Answerable cases need expected_sources or evidence_keywords.")
+        return self
+
+
+class GenerateRequest(BaseModel):
+    filename: str
+    n: int = Field(default=5, ge=1, le=10)
+
+
+class EvalRunRequest(BaseModel):
+    use_judge: bool = True
+    case_ids: Optional[List[str]] = None
+    delay: float = Field(default=2.0, ge=0, le=30)
+    top_k: int = Field(default=rag_engine.TOP_K, ge=1, le=20)
+    mode: Literal["hybrid", "vector", "bm25"] = rag_engine.RETRIEVAL_MODE
+    rerank: bool = rag_engine.RERANK_ENABLED
+    neighbor_window: int = Field(default=rag_engine.NEIGHBOR_WINDOW, ge=0, le=3)
+    min_score: float = Field(default=rag_engine.MIN_SCORE, ge=0, le=1)
+
+
+@app.get("/eval/dataset")
+def eval_dataset():
+    return {"cases": evaluation.load_dataset()}
+
+
+@app.post("/eval/dataset")
+def eval_add(case: EvalCase):
+    return evaluation.add_case(case.model_dump())
+
+
+@app.delete("/eval/dataset/{case_id}")
+def eval_delete(case_id: str):
+    if not evaluation.delete_case(case_id):
+        raise HTTPException(status_code=404, detail="Test case not found.")
+    return {"deleted": case_id}
+
+
+@app.post("/eval/dataset/generate")
+def eval_generate(req: GenerateRequest):
+    try:
+        added = evaluation.generate_cases(req.filename, req.n)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Generation failed: {e}")
+    return {"added": len(added), "cases": added}
+
+
+@app.post("/eval/run")
+def eval_run(req: EvalRunRequest):
+    params = rag_engine.RetrievalParams(
+        **req.model_dump(exclude={"use_judge", "case_ids", "delay"})
+    )
+    try:
+        return evaluation.run_evaluation(params, req.use_judge, req.case_ids, req.delay)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/eval/runs")
+def eval_runs():
+    return {"runs": evaluation.list_runs()}
+
+
+@app.get("/eval/runs/{run_id}")
+def eval_run_detail(run_id: str):
+    run = evaluation.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return run
