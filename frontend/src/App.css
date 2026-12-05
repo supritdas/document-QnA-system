@@ -224,3 +224,25 @@ body {
 .hint { color: var(--muted); font-size: 0.75rem; }
 .doc-item input[type="checkbox"] { flex-shrink: 0; cursor: pointer; }
 .doc-info { flex: 1; }
+
+.settings button {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: none;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.settings button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.eval-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+.eval-table td { padding: 3px 0; border-bottom: 1px solid var(--border); }
+.eval-table td:last-child { text-align: right; font-weight: 600; }
+
+.flag { margin-top: 10px; padding: 6px 10px; border-radius: 8px; font-size: 0.8rem; }
+.flag ul { margin: 4px 0 0; padding-left: 18px; }
+.flag.warn { background: #fffbeb; color: #b45309; }
+.flag.good { background: #ecfdf3; color: var(--ok); }
+.flag.bad { background: #fef2f2; color: var(--danger); }
