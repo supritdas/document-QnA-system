@@ -56,6 +56,8 @@ INSUFFICIENT_THRESHOLD = float(os.getenv("INSUFFICIENT_CONTEXT_THRESHOLD", 0.02)
 MIN_QUERY_OVERLAP = float(os.getenv("MIN_QUERY_OVERLAP", 0.3))
 REFUSE_ON_INSUFFICIENT = _env_bool("REFUSE_ON_INSUFFICIENT", False)
 
+MEMORY_TURNS = int(os.getenv("MEMORY_TURNS", 6))
+
 
 # ---------------------------------------------------------------------------
 # Text extraction
@@ -420,11 +422,25 @@ def _groq_client() -> Groq:
     return Groq(api_key=api_key)
 
 
+_REFERENCE_RE = re.compile(
+    r"\b(it|its|they|them|their|this|that|these|those|he|she|his|her|former|latter|"
+    r"above|previous|earlier|same|also|another|more|else)\b",
+    re.I,
+)
+
+
+def _needs_rewrite(question: str) -> bool:
+    """Skip the extra LLM call when the question is clearly self-contained."""
+    return len(question.split()) <= 8 or bool(_REFERENCE_RE.search(question))
+
+
 def rewrite_question(question: str, history: Optional[List[Dict]]) -> str:
     """Turn a follow-up into a standalone search query using recent chat turns."""
-    if not history:
+    if not history or not _needs_rewrite(question):
         return question
-    convo = "\n".join(f"{h['role']}: {h['content'][:500]}" for h in history[-6:])
+    convo = "\n".join(
+        f"{h['role']}: {h['content'][:500]}" for h in history[-MEMORY_TURNS * 2:]
+    )
     resp = _groq_client().chat.completions.create(
         model=GROQ_MODEL,
         temperature=0,
@@ -511,6 +527,8 @@ def assess_context(question: str, top: List[Dict], reranked: bool) -> Dict:
 SYSTEM_PROMPT = (
     "You are a precise document assistant. Answer the user's question using ONLY "
     "the provided context excerpts. Each excerpt is labeled with its source file. "
+    "Earlier conversation turns are provided only to resolve references like 'it' or "
+    "'that section'; never treat them as a source of facts. "
     "If the context does not contain the answer, say you could not find it in the "
     "uploaded documents. Be concise, and mention source filenames when relevant."
 )
@@ -560,13 +578,13 @@ def query_documents(
     )
     sources = list(dict.fromkeys(c["meta"]["source"] for c in r["top"]))
 
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for h in (history or [])[-MEMORY_TURNS * 2:]:
+        messages.append({"role": h["role"], "content": h["content"][:1000]})
+    messages.append({"role": "user", "content": f"Context:\n{context}\n\nQuestion: {question}"})
+
     completion = client.chat.completions.create(
-        model=GROQ_MODEL,
-        temperature=0.2,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {question}"},
-        ],
+        model=GROQ_MODEL, temperature=0.2, messages=messages
     )
     return {
         **base,
