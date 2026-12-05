@@ -5,15 +5,17 @@ Run:  uvicorn main:app --reload --port 8000
 """
 
 import os
-import re
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import List, Literal, Optional
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 
+import access
+import auth
 import evaluation
 import memory
 import rag_engine
@@ -26,6 +28,8 @@ MAX_FILE_MB = 20
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    auth.init_db()
+    access.init_db()
     memory.init_db()
     rag_engine.get_embedder()
     rag_engine.get_collection()
@@ -64,7 +68,7 @@ class AskRequest(BaseModel):
     bm25_weight: float = Field(default=rag_engine.BM25_WEIGHT, ge=0, le=10)
     min_score: float = Field(default=rag_engine.MIN_SCORE, ge=0, le=1)
     neighbor_window: int = Field(default=rag_engine.NEIGHBOR_WINDOW, ge=0, le=3)
-    sources: Optional[List[str]] = None
+    doc_ids: Optional[List[str]] = None
     file_types: Optional[List[str]] = None
     history: Optional[List[ChatTurn]] = None
     verify: bool = False
@@ -91,12 +95,9 @@ class AskResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # User Dependency
 # ---------------------------------------------------------------------------
-def current_user(x_user_id: Optional[str] = Header(default=None)) -> str:
-    """Per-browser user id from the X-User-Id header (swapped for JWT in the auth step)."""
-    uid = (x_user_id or "anonymous").strip()
-    if not re.fullmatch(r"[\w.-]{1,64}", uid):
-        raise HTTPException(status_code=400, detail="Invalid X-User-Id header.")
-    return uid
+def current_user(user: dict = Depends(auth.current_user)) -> str:
+    """User id for the per-user memory endpoints (JWT-authenticated)."""
+    return user["id"]
 
 
 
@@ -109,13 +110,21 @@ def health():
     return {"status": "ok"}
 
 
+def _require_access(user: dict, doc_id: str, levels: tuple) -> str:
+    level = access.access_level(user, doc_id)
+    if level is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if level not in levels:
+        raise HTTPException(status_code=403, detail="You do not have permission to do that.")
+    return level
+
+
 @app.post("/upload")
-def upload(files: List[UploadFile] = File(...)):
-    """Upload and index one or more files. Returns per-file results/errors."""
+def upload(files: List[UploadFile] = File(...), user: dict = Depends(auth.current_user)):
+    """Upload and index one or more files into the caller's own library."""
     indexed, errors = [], []
 
     for f in files:
-        # Strip any path components for safety
         name = os.path.basename(f.filename or "")
         try:
             if not name:
@@ -123,7 +132,11 @@ def upload(files: List[UploadFile] = File(...)):
             data = f.file.read()
             if len(data) > MAX_FILE_MB * 1024 * 1024:
                 raise ValueError(f"File exceeds {MAX_FILE_MB} MB limit.")
-            indexed.append(rag_engine.process_and_index(name, data))
+            existing = access.find_owned(user["id"], name)
+            doc_id = existing["id"] if existing else uuid.uuid4().hex
+            info = rag_engine.process_and_index(name, data, doc_id, user["id"])
+            access.upsert_document(doc_id, user["id"], name, info["chunks"], info["file_type"])
+            indexed.append({"id": doc_id, "filename": name, "chunks": info["chunks"]})
         except ValueError as e:
             errors.append({"filename": name or "unknown", "error": str(e)})
         except Exception as e:  # corrupt PDFs, etc.
@@ -135,40 +148,45 @@ def upload(files: List[UploadFile] = File(...)):
 
 
 @app.get("/documents")
-def documents():
-    """List indexed documents with chunk counts."""
-    return {"documents": rag_engine.list_documents()}
+def documents(scope: Literal["mine", "all"] = "mine", user: dict = Depends(auth.current_user)):
+    """Documents you own or that were shared with you. Admins may pass scope=all."""
+    if scope == "all" and user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required.")
+    return {"documents": access.list_documents(user, include_all=(scope == "all"))}
 
 
-@app.delete("/documents/{filename}")
-def delete_document(filename: str):
-    """Delete a document (all its chunks) by filename."""
-    removed = rag_engine.delete_document(filename)
-    if removed == 0:
-        raise HTTPException(status_code=404, detail=f"'{filename}' not found.")
-    memory.remove_document_references(filename)
-    return {"deleted": filename, "chunks_removed": removed}
+@app.delete("/documents/{doc_id}")
+def delete_document(doc_id: str, user: dict = Depends(auth.current_user)):
+    _require_access(user, doc_id, ("owner", "admin", "write"))
+    removed = rag_engine.delete_document(doc_id)
+    access.delete_document_record(doc_id)
+    memory.remove_document_references(doc_id)
+    return {"deleted": doc_id, "chunks_removed": removed}
 
 
 @app.get("/retrieval-config")
-def retrieval_config():
+def retrieval_config(_: dict = Depends(auth.current_user)):
     """Default retrieval parameters (from .env)."""
     return asdict(rag_engine.RetrievalParams())
 
 
-def _answer(question: str, req: AskRequest, history: Optional[List[dict]],
+def _answer(user_id: str, question: str, req: AskRequest, history: Optional[List[dict]],
             scope: Optional[List[str]] = None) -> dict:
-    """Shared by /ask and conversation asks. `scope` restricts search to these filenames."""
-    sources = req.sources
+    """Retrieval is always limited to documents this user may read; collection and
+    request selections can only narrow that set."""
+    allowed = set(access.readable_doc_ids(user_id))
     if scope is not None:
-        sources = [s for s in scope if not req.sources or s in req.sources]
-        if not sources:  # empty collection: never fall back to searching everything
-            return {"answer": rag_engine.NOT_FOUND, "sources": [], "retrieved": [],
-                    "search_query": question, "context_sufficient": False, "confidence": 0.0}
+        allowed &= set(scope)
+    if req.doc_ids:
+        allowed &= set(req.doc_ids)
+
+    if not allowed:
+        return {"answer": rag_engine.NOT_FOUND, "sources": [], "retrieved": [],
+                "search_query": question, "context_sufficient": False, "confidence": 0.0}
 
     params = rag_engine.RetrievalParams(
-        **req.model_dump(exclude={"question", "history", "verify", "sources"}),
-        sources=sources,
+        **req.model_dump(exclude={"question", "history", "verify", "doc_ids"}),
+        doc_ids=sorted(allowed),
     )
     result = rag_engine.query_documents(question, params, history)
     if req.verify and result.get("context"):
@@ -182,22 +200,22 @@ def _answer(question: str, req: AskRequest, history: Optional[List[dict]],
 
 
 @app.post("/ask", response_model=AskResponse)
-def ask(req: AskRequest):
+def ask(req: AskRequest, user: str = Depends(current_user)):
     """Stateless Q&A (history supplied by the caller)."""
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
     history = [t.model_dump() for t in req.history] if req.history else None
     try:
-        return _answer(question, req, history)
+        return _answer(user, question, req, history)
     except RuntimeError as e:
         raise HTTPException(status_code=500, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"LLM request failed: {e}")
-
 # ---------------------------------------------------------------------------
 # Evaluation
 # ---------------------------------------------------------------------------
+eval_router = APIRouter(prefix="/eval", dependencies=[Depends(auth.require_admin)])
 class EvalCase(BaseModel):
     question: str = Field(..., min_length=1, max_length=1000)
     expected_answer: str = Field(default="", max_length=2000)
@@ -213,7 +231,7 @@ class EvalCase(BaseModel):
 
 
 class GenerateRequest(BaseModel):
-    filename: str
+    doc_id: str
     n: int = Field(default=5, ge=1, le=10)
 
 
@@ -228,27 +246,30 @@ class EvalRunRequest(BaseModel):
     min_score: float = Field(default=rag_engine.MIN_SCORE, ge=0, le=1)
 
 
-@app.get("/eval/dataset")
+@eval_router.get("/dataset")
 def eval_dataset():
     return {"cases": evaluation.load_dataset()}
 
 
-@app.post("/eval/dataset")
+@eval_router.post("/dataset")
 def eval_add(case: EvalCase):
     return evaluation.add_case(case.model_dump())
 
 
-@app.delete("/eval/dataset/{case_id}")
+@eval_router.delete("/dataset/{case_id}")
 def eval_delete(case_id: str):
     if not evaluation.delete_case(case_id):
         raise HTTPException(status_code=404, detail="Test case not found.")
     return {"deleted": case_id}
 
 
-@app.post("/eval/dataset/generate")
+@eval_router.post("/dataset/generate")
 def eval_generate(req: GenerateRequest):
+    doc = access.get_document(req.doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
     try:
-        added = evaluation.generate_cases(req.filename, req.n)
+        added = evaluation.generate_cases(doc["id"], doc["filename"], req.n)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -256,7 +277,7 @@ def eval_generate(req: GenerateRequest):
     return {"added": len(added), "cases": added}
 
 
-@app.post("/eval/run")
+@eval_router.post("/run")
 def eval_run(req: EvalRunRequest):
     params = rag_engine.RetrievalParams(
         **req.model_dump(exclude={"use_judge", "case_ids", "delay"})
@@ -269,12 +290,12 @@ def eval_run(req: EvalRunRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/eval/runs")
+@eval_router.get("/runs")
 def eval_runs():
     return {"runs": evaluation.list_runs()}
 
 
-@app.get("/eval/runs/{run_id}")
+@eval_router.get("/runs/{run_id}")
 def eval_run_detail(run_id: str):
     run = evaluation.get_run(run_id)
     if not run:
@@ -299,21 +320,28 @@ class ConversationCreate(BaseModel):
     title: str = Field(default="New chat", max_length=100)
 
 
-def _check_files(filenames: List[str]) -> None:
-    known = {d["filename"] for d in rag_engine.list_documents()}
-    missing = [f for f in filenames if f not in known]
-    if missing:
-        raise HTTPException(status_code=400, detail=f"Unknown documents: {missing}")
+class CollectionCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    doc_ids: List[str] = []
 
 
+class CollectionDocs(BaseModel):
+    doc_ids: List[str]
+
+def _check_docs(user_id: str, doc_ids: List[str]) -> None:
+    readable = set(access.readable_doc_ids(user_id))
+    bad = [d for d in doc_ids if d not in readable]
+    if bad:
+        raise HTTPException(status_code=400, detail=f"Unknown or inaccessible documents: {bad}")
+    
 @app.post("/collections")
 def collection_create(body: CollectionCreate, user: str = Depends(current_user)):
     name = body.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="Name cannot be empty.")
-    _check_files(body.filenames)
+    _check_docs(user, body.doc_ids)
     try:
-        return memory.create_collection(user, name, body.filenames)
+        return memory.create_collection(user, name, body.doc_ids)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -326,8 +354,8 @@ def collection_list(user: str = Depends(current_user)):
 @app.put("/collections/{collection_id}/documents")
 def collection_set_docs(collection_id: str, body: CollectionDocs,
                         user: str = Depends(current_user)):
-    _check_files(body.filenames)
-    col = memory.set_collection_documents(user, collection_id, body.filenames)
+    _check_docs(user, body.doc_ids)
+    col = memory.set_collection_documents(user, collection_id, body.doc_ids)
     if not col:
         raise HTTPException(status_code=404, detail="Collection not found.")
     return col
@@ -386,7 +414,7 @@ def conversation_ask(conv_id: str, req: AskRequest, user: str = Depends(current_
 
     history = memory.recent_history(conv_id, rag_engine.MEMORY_TURNS)
     try:
-        result = _answer(question, req, history, scope)
+        result = _answer(user, question, req, history, scope)
     except RuntimeError as e:
         raise HTTPException(status_code=500, detail=str(e))
     except Exception as e:
@@ -400,3 +428,113 @@ def conversation_ask(conv_id: str, req: AskRequest, user: str = Depends(current_
     if conv["title"] == "New chat":
         memory.set_title(conv_id, question[:60])
     return result
+
+
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+class Credentials(BaseModel):
+    username: str = Field(..., min_length=3, max_length=32)
+    password: str = Field(..., min_length=8, max_length=72)
+
+
+def _token_response(user: dict) -> dict:
+    return {"access_token": auth.create_token(user), "token_type": "bearer", "user": user}
+
+
+@app.post("/auth/register")
+def register(body: Credentials):
+    if not auth.ALLOW_REGISTRATION:
+        raise HTTPException(status_code=403, detail="Registration is disabled.")
+    try:
+        user = auth.create_user(body.username, body.password)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _token_response(user)
+
+
+@app.post("/auth/login")
+def login(body: Credentials):
+    user = auth.authenticate(body.username, body.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Incorrect username or password.")
+    return _token_response(user)
+
+
+@app.get("/auth/me")
+def me(user: dict = Depends(auth.current_user)):
+    return user
+
+
+# ---------------------------------------------------------------------------
+# Document-level permissions
+# ---------------------------------------------------------------------------
+class ShareRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=32)
+    permission: Literal["read", "write"] = "read"
+
+
+@app.get("/documents/{doc_id}/permissions")
+def doc_permissions(doc_id: str, user: dict = Depends(auth.current_user)):
+    _require_access(user, doc_id, ("owner", "admin"))
+    doc = access.get_document(doc_id)
+    return {"owner": doc["owner"], "permissions": access.list_permissions(doc_id)}
+
+
+@app.put("/documents/{doc_id}/permissions")
+def doc_share(doc_id: str, body: ShareRequest, user: dict = Depends(auth.current_user)):
+    _require_access(user, doc_id, ("owner", "admin"))
+    target = auth.get_user_by_username(body.username)
+    if not target or not target["is_active"]:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if target["id"] == access.get_document(doc_id)["owner_id"]:
+        raise HTTPException(status_code=400, detail="The owner already has full access.")
+    access.grant(doc_id, target["id"], body.permission)
+    return {"permissions": access.list_permissions(doc_id)}
+
+
+@app.delete("/documents/{doc_id}/permissions/{username}")
+def doc_revoke(doc_id: str, username: str, user: dict = Depends(auth.current_user)):
+    _require_access(user, doc_id, ("owner", "admin"))
+    target = auth.get_user_by_username(username)
+    if not target or not access.revoke(doc_id, target["id"]):
+        raise HTTPException(status_code=404, detail="Permission not found.")
+    return {"permissions": access.list_permissions(doc_id)}
+
+
+# ---------------------------------------------------------------------------
+# Admin: user management
+# ---------------------------------------------------------------------------
+class UserUpdate(BaseModel):
+    role: Optional[Literal["admin", "user"]] = None
+    is_active: Optional[bool] = None
+
+
+class AdminCreateUser(Credentials):
+    role: Literal["admin", "user"] = "user"
+
+
+@app.get("/admin/users")
+def admin_users(_: dict = Depends(auth.require_admin)):
+    return {"users": auth.list_users()}
+
+
+@app.post("/admin/users")
+def admin_create_user(body: AdminCreateUser, _: dict = Depends(auth.require_admin)):
+    try:
+        return auth.create_user(body.username, body.password, body.role)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.put("/admin/users/{user_id}")
+def admin_update_user(user_id: str, body: UserUpdate, admin: dict = Depends(auth.require_admin)):
+    if user_id == admin["id"]:
+        raise HTTPException(status_code=400, detail="You cannot change your own role or status.")
+    updated = auth.update_user(user_id, body.role, body.is_active)
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return updated
+
+app.include_router(eval_router)
