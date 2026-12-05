@@ -24,3 +24,5 @@ Thumbs.db
 
 # Archives
 *.zip
+
+backend/eval_results/
