@@ -384,7 +384,67 @@ export default function App() {
         </div>
 
         {notice && <div className={`notice ${notice.type}`}>{notice.text}</div>}
-        
+
+        <h2 className="section-title">Collection</h2>
+        <select
+          className="select"
+          value={activeCollection}
+          onChange={(e) => setActiveCollection(e.target.value)}
+        >
+          <option value="">No collection (all documents)</option>
+          {collections.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name} ({c.documents.length})
+            </option>
+          ))}
+        </select>
+        <div className="btn-row">
+          <button className="mini-btn" onClick={createCollection}>
+            + From ticked
+          </button>
+          {activeCollection && (
+            <>
+              <button className="mini-btn" onClick={updateCollectionDocs}>
+                Set docs
+              </button>
+              <button className="mini-btn danger" onClick={deleteCollection}>
+                Delete
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className="section-head">
+          <h2 className="section-title">Conversations</h2>
+          <button className="link-btn" onClick={newChat}>
+            + New chat
+          </button>
+        </div>
+        <ul className="doc-list conv-list">
+          {conversations.length === 0 && <li className="empty">No conversations yet.</li>}
+          {conversations.map((c) => (
+            <li
+              key={c.id}
+              className={`doc-item conv-item ${c.id === activeConv ? "active" : ""}`}
+              onClick={() => openConversation(c.id)}
+            >
+              <span className="doc-name" title={c.title}>
+                {c.title}
+              </span>
+              <button
+                className="icon-btn"
+                title="Delete"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  deleteConversation(c.id);
+                }}
+              >
+                ✕
+              </button>
+            </li>
+          ))}
+        </ul>
+
         <button className="link-btn" onClick={() => setShowSettings((s) => !s)}>
           ⚙ Retrieval settings
         </button>
