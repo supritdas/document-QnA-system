@@ -5,18 +5,17 @@ Run:  uvicorn main:app --reload --port 8000
 """
 
 import os
+import re
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import List, Literal, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
 from pydantic import BaseModel, Field, model_validator
 
 import evaluation
-import rag_engine
-
+import memory
 import rag_engine
 
 MAX_FILE_MB = 20
@@ -27,6 +26,7 @@ MAX_FILE_MB = 20
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    memory.init_db()
     rag_engine.get_embedder()
     rag_engine.get_collection()
     if rag_engine.RERANK_ENABLED:
@@ -85,6 +85,20 @@ class AskResponse(BaseModel):
     context_sufficient: Optional[bool] = None
     confidence: Optional[float] = None
     verification: Optional[dict] = None
+    
+    
+
+# ---------------------------------------------------------------------------
+# User Dependency
+# ---------------------------------------------------------------------------
+def current_user(x_user_id: Optional[str] = Header(default=None)) -> str:
+    """Per-browser user id from the X-User-Id header (swapped for JWT in the auth step)."""
+    uid = (x_user_id or "anonymous").strip()
+    if not re.fullmatch(r"[\w.-]{1,64}", uid):
+        raise HTTPException(status_code=400, detail="Invalid X-User-Id header.")
+    return uid
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +146,7 @@ def delete_document(filename: str):
     removed = rag_engine.delete_document(filename)
     if removed == 0:
         raise HTTPException(status_code=404, detail=f"'{filename}' not found.")
+    memory.remove_document_references(filename)
     return {"deleted": filename, "chunks_removed": removed}
 
 
@@ -141,33 +156,44 @@ def retrieval_config():
     return asdict(rag_engine.RetrievalParams())
 
 
+def _answer(question: str, req: AskRequest, history: Optional[List[dict]],
+            scope: Optional[List[str]] = None) -> dict:
+    """Shared by /ask and conversation asks. `scope` restricts search to these filenames."""
+    sources = req.sources
+    if scope is not None:
+        sources = [s for s in scope if not req.sources or s in req.sources]
+        if not sources:  # empty collection: never fall back to searching everything
+            return {"answer": rag_engine.NOT_FOUND, "sources": [], "retrieved": [],
+                    "search_query": question, "context_sufficient": False, "confidence": 0.0}
+
+    params = rag_engine.RetrievalParams(
+        **req.model_dump(exclude={"question", "history", "verify", "sources"}),
+        sources=sources,
+    )
+    result = rag_engine.query_documents(question, params, history)
+    if req.verify and result.get("context"):
+        try:
+            result["verification"] = evaluation.verify_answer(
+                question, result["answer"], result["context"]
+            )
+        except Exception:
+            result["verification"] = None
+    return result
+
+
 @app.post("/ask", response_model=AskResponse)
 def ask(req: AskRequest):
-    """Answer a question using the advanced RAG pipeline."""
+    """Stateless Q&A (history supplied by the caller)."""
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
-
-    params = rag_engine.RetrievalParams(
-        **req.model_dump(exclude={"question", "history", "verify"})
-    )
     history = [t.model_dump() for t in req.history] if req.history else None
     try:
-        result = rag_engine.query_documents(question, params, history)
-        if req.verify and result.get("context"):
-            try:
-                result["verification"] = evaluation.verify_answer(
-                    question, result["answer"], result["context"]
-                )
-            except Exception:
-                result["verification"] = None
-        return result
-    except RuntimeError as e:  # e.g. missing API key
+        return _answer(question, req, history)
+    except RuntimeError as e:
         raise HTTPException(status_code=500, detail=str(e))
-    except Exception as e:  # Groq/network/rate-limit errors
+    except Exception as e:
         raise HTTPException(status_code=502, detail=f"LLM request failed: {e}")
-
-
 
 # ---------------------------------------------------------------------------
 # Evaluation
@@ -254,3 +280,123 @@ def eval_run_detail(run_id: str):
     if not run:
         raise HTTPException(status_code=404, detail="Run not found.")
     return run
+
+
+# ---------------------------------------------------------------------------
+# Collections & conversations (scoped per user)
+# ---------------------------------------------------------------------------
+class CollectionCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    filenames: List[str] = []
+
+
+class CollectionDocs(BaseModel):
+    filenames: List[str]
+
+
+class ConversationCreate(BaseModel):
+    collection_id: Optional[str] = None
+    title: str = Field(default="New chat", max_length=100)
+
+
+def _check_files(filenames: List[str]) -> None:
+    known = {d["filename"] for d in rag_engine.list_documents()}
+    missing = [f for f in filenames if f not in known]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Unknown documents: {missing}")
+
+
+@app.post("/collections")
+def collection_create(body: CollectionCreate, user: str = Depends(current_user)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name cannot be empty.")
+    _check_files(body.filenames)
+    try:
+        return memory.create_collection(user, name, body.filenames)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.get("/collections")
+def collection_list(user: str = Depends(current_user)):
+    return {"collections": memory.list_collections(user)}
+
+
+@app.put("/collections/{collection_id}/documents")
+def collection_set_docs(collection_id: str, body: CollectionDocs,
+                        user: str = Depends(current_user)):
+    _check_files(body.filenames)
+    col = memory.set_collection_documents(user, collection_id, body.filenames)
+    if not col:
+        raise HTTPException(status_code=404, detail="Collection not found.")
+    return col
+
+
+@app.delete("/collections/{collection_id}")
+def collection_delete(collection_id: str, user: str = Depends(current_user)):
+    if not memory.delete_collection(user, collection_id):
+        raise HTTPException(status_code=404, detail="Collection not found.")
+    return {"deleted": collection_id}
+
+
+@app.post("/conversations")
+def conversation_create(body: ConversationCreate, user: str = Depends(current_user)):
+    try:
+        return memory.create_conversation(user, body.collection_id, body.title)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/conversations")
+def conversation_list(collection_id: Optional[str] = None, user: str = Depends(current_user)):
+    """collection_id: omit for all, 'none' for no collection, or a collection id."""
+    return {"conversations": memory.list_conversations(user, collection_id)}
+
+
+@app.get("/conversations/{conv_id}")
+def conversation_get(conv_id: str, user: str = Depends(current_user)):
+    conv = memory.get_conversation(user, conv_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return conv
+
+
+@app.delete("/conversations/{conv_id}")
+def conversation_delete(conv_id: str, user: str = Depends(current_user)):
+    if not memory.delete_conversation(user, conv_id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {"deleted": conv_id}
+
+
+@app.post("/conversations/{conv_id}/ask", response_model=AskResponse)
+def conversation_ask(conv_id: str, req: AskRequest, user: str = Depends(current_user)):
+    """Ask within a conversation: history is loaded from, and saved to, the database."""
+    conv = memory.get_conversation(user, conv_id, with_messages=False)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
+    scope = None
+    if conv["collection_id"]:
+        col = memory.get_collection(user, conv["collection_id"])
+        scope = col["documents"] if col else []
+
+    history = memory.recent_history(conv_id, rag_engine.MEMORY_TURNS)
+    try:
+        result = _answer(question, req, history, scope)
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"LLM request failed: {e}")
+
+    memory.add_message(user, conv_id, "user", question)
+    memory.add_message(
+        user, conv_id, "assistant", result["answer"],
+        {k: result.get(k) for k in ("sources", "confidence", "context_sufficient", "verification")},
+    )
+    if conv["title"] == "New chat":
+        memory.set_title(conv_id, question[:60])
+    return result
