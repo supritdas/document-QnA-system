@@ -213,26 +213,25 @@ def embed_texts(texts: List[str]) -> List[List[float]]:
 # ---------------------------------------------------------------------------
 # Indexing & document management
 # ---------------------------------------------------------------------------
-def process_and_index(filename: str, file_bytes: bytes) -> Dict:
-    """Extract -> chunk -> embed -> store. Re-uploading a filename replaces it."""
+def process_and_index(filename: str, file_bytes: bytes, doc_id: str, owner_id: str) -> Dict:
+    """Extract -> chunk -> embed -> store. Re-indexing a doc_id replaces its old chunks."""
     text = extract_text(filename, file_bytes)
     chunks = chunk_text(text)
     if not chunks:
         raise ValueError(f"'{filename}' produced no chunks.")
 
     collection = get_collection()
-    collection.delete(where={"source": filename})  # replace any old version
+    collection.delete(where={"doc_id": doc_id})  # replace any old version
 
     embeddings = embed_texts(chunks)
-    ids = [f"{filename}::{i}" for i in range(len(chunks))]
-    
     file_type = os.path.splitext(filename)[1].lower().lstrip(".")
+    ids = [f"{doc_id}::{i}" for i in range(len(chunks))]
     metadatas = [
-        {"source": filename, "chunk_index": i, "file_type": file_type}
+        {"source": filename, "doc_id": doc_id, "owner_id": owner_id,
+         "chunk_index": i, "file_type": file_type}
         for i in range(len(chunks))
     ]
 
-    # Add in batches to stay under Chroma's max batch size
     batch = 500
     for start in range(0, len(chunks), batch):
         end = start + batch
@@ -243,25 +242,16 @@ def process_and_index(filename: str, file_bytes: bytes) -> Dict:
             metadatas=metadatas[start:end],
         )
     _invalidate_bm25()
-    return {"filename": filename, "chunks": len(chunks)}
+    return {"doc_id": doc_id, "filename": filename, "chunks": len(chunks), "file_type": file_type}
 
 
-def list_documents() -> List[Dict]:
-    """Return [{'filename': str, 'chunks': int}, ...] sorted by filename."""
-    data = get_collection().get(include=["metadatas"])
-    counts: Dict[str, int] = {}
-    for meta in data["metadatas"] or []:
-        counts[meta["source"]] = counts.get(meta["source"], 0) + 1
-    return [{"filename": n, "chunks": c} for n, c in sorted(counts.items())]
-
-
-def delete_document(filename: str) -> int:
-    """Delete all chunks for a filename. Returns number of chunks removed."""
+def delete_document(doc_id: str) -> int:
+    """Delete all chunks for a document id. Returns number of chunks removed."""
     collection = get_collection()
-    existing = collection.get(where={"source": filename}, include=[])
+    existing = collection.get(where={"doc_id": doc_id}, include=[])
     n = len(existing["ids"])
     if n:
-        collection.delete(where={"source": filename})
+        collection.delete(where={"doc_id": doc_id})
         _invalidate_bm25()
     return n
 
@@ -280,7 +270,7 @@ class RetrievalParams:
     bm25_weight: float = BM25_WEIGHT
     min_score: float = MIN_SCORE
     neighbor_window: int = NEIGHBOR_WINDOW
-    sources: Optional[List[str]] = None       # metadata filter: filenames
+    doc_ids: Optional[List[str]] = None       # access/selection filter: document ids
     file_types: Optional[List[str]] = None    # metadata filter: pdf/docx/txt
 
 
@@ -291,8 +281,8 @@ def _norm_types(types: List[str]) -> List[str]:
 def _build_where(p: RetrievalParams) -> Optional[Dict]:
     """Chroma metadata filter for vector search."""
     conds = []
-    if p.sources:
-        conds.append({"source": {"$in": p.sources}})
+    if p.doc_ids is not None:
+        conds.append({"doc_id": {"$in": p.doc_ids}})
     if p.file_types:
         conds.append({"file_type": {"$in": _norm_types(p.file_types)}})
     if not conds:
@@ -302,12 +292,11 @@ def _build_where(p: RetrievalParams) -> Optional[Dict]:
 
 def _matches(meta: Dict, p: RetrievalParams) -> bool:
     """Same metadata filter applied in Python for BM25."""
-    if p.sources and meta.get("source") not in p.sources:
+    if p.doc_ids is not None and meta.get("doc_id") not in p.doc_ids:
         return False
     if p.file_types and meta.get("file_type") not in _norm_types(p.file_types):
         return False
     return True
-
 
 # ---------------------------------------------------------------------------
 # BM25 (keyword) index, cached and rebuilt after any index change
@@ -461,20 +450,20 @@ def rewrite_question(question: str, history: Optional[List[Dict]]) -> str:
 
 
 def _expand_neighbors(chunks: List[Dict], window: int) -> List[Dict]:
-    """Add adjacent chunks (same source) around each hit; return in reading order."""
+    """Add adjacent chunks (same document) around each hit; return in reading order."""
     if window <= 0:
         return chunks
     have = {c["id"]: c for c in chunks}
     wanted = set()
     for c in chunks:
-        src, idx = c["meta"]["source"], c["meta"]["chunk_index"]
-        wanted.update(f"{src}::{j}" for j in range(max(0, idx - window), idx + window + 1))
+        doc, idx = c["meta"]["doc_id"], c["meta"]["chunk_index"]
+        wanted.update(f"{doc}::{j}" for j in range(max(0, idx - window), idx + window + 1))
     missing = [i for i in wanted if i not in have]
     if missing:
         got = get_collection().get(ids=missing, include=["documents", "metadatas"])
         for i, d, m in zip(got["ids"], got["documents"], got["metadatas"]):
             have[i] = {"id": i, "text": d, "meta": m, "score": None}
-    return sorted(have.values(), key=lambda c: (c["meta"]["source"], c["meta"]["chunk_index"]))
+    return sorted(have.values(), key=lambda c: (c["meta"]["doc_id"], c["meta"]["chunk_index"]))
 
 
 def retrieve(question: str, p: RetrievalParams, history: Optional[List[Dict]] = None) -> Dict:
@@ -543,6 +532,10 @@ def query_documents(
 ) -> Dict:
     """Retrieve relevant chunks and ask Groq. Returns answer, sources, retrieval details."""
     p = params or RetrievalParams()
+    if p.doc_ids is not None and not p.doc_ids:  # user has no accessible documents
+        return {"answer": NOT_FOUND, "sources": [], "retrieved": [],
+                "search_query": question, "context_sufficient": False,
+                "confidence": 0.0, "context": ""}
     client = _groq_client()
 
     if get_collection().count() == 0:

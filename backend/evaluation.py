@@ -79,9 +79,9 @@ GENERATE_PROMPT = (
 )
 
 
-def generate_cases(filename: str, n: int = 5) -> List[Dict]:
+def generate_cases(doc_id: str, filename: str, n: int = 5) -> List[Dict]:
     """Auto-build test cases from random chunks of an indexed document."""
-    data = rag_engine.get_collection().get(where={"source": filename}, include=["documents"])
+    data = rag_engine.get_collection().get(where={"doc_id": doc_id}, include=["documents"])
     docs = data["documents"] or []
     if not docs:
         raise ValueError(f"'{filename}' not found.")

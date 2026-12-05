@@ -11,8 +11,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "chat.db")
+import json
+import sqlite3
+import uuid
+from typing import Dict, List, Optional
+
+from db import conn as _conn, now as _now
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS collections (
@@ -24,8 +28,8 @@ CREATE TABLE IF NOT EXISTS collections (
 );
 CREATE TABLE IF NOT EXISTS collection_documents (
   collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
-  filename TEXT NOT NULL,
-  PRIMARY KEY (collection_id, filename)
+  doc_id TEXT NOT NULL,
+  PRIMARY KEY (collection_id, doc_id)
 );
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY,
@@ -48,24 +52,8 @@ CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id, id);
 """
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
 
 @contextmanager
-def _conn():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
 
 def init_db() -> None:
     with _conn() as c:
@@ -81,17 +69,18 @@ def _collection_row(c, user_id: str, cid: str) -> Optional[Dict]:
     ).fetchone()
     if not row:
         return None
-    files = [
-        r["filename"]
+    doc_ids = [
+        r["doc_id"]
         for r in c.execute(
-            "SELECT filename FROM collection_documents WHERE collection_id = ? ORDER BY filename",
+            "SELECT doc_id FROM collection_documents WHERE collection_id = ? ORDER BY doc_id",
             (cid,),
         )
     ]
-    return {"id": row["id"], "name": row["name"], "created_at": row["created_at"], "documents": files}
+    return {"id": row["id"], "name": row["name"], "created_at": row["created_at"],
+            "documents": doc_ids}
 
 
-def create_collection(user_id: str, name: str, filenames: List[str]) -> Dict:
+def create_collection(user_id: str, name: str, doc_ids: List[str]) -> Dict:
     cid = uuid.uuid4().hex[:12]
     with _conn() as c:
         try:
@@ -103,7 +92,7 @@ def create_collection(user_id: str, name: str, filenames: List[str]) -> Dict:
             raise ValueError(f"Collection '{name}' already exists.")
         c.executemany(
             "INSERT OR IGNORE INTO collection_documents VALUES (?, ?)",
-            [(cid, f) for f in set(filenames)],
+            [(cid, d) for d in set(doc_ids)],
         )
         return _collection_row(c, user_id, cid)
 
@@ -120,14 +109,14 @@ def list_collections(user_id: str) -> List[Dict]:
         return [_collection_row(c, user_id, i) for i in ids]
 
 
-def set_collection_documents(user_id: str, cid: str, filenames: List[str]) -> Optional[Dict]:
+def set_collection_documents(user_id: str, cid: str, doc_ids: List[str]) -> Optional[Dict]:
     with _conn() as c:
         if not _collection_row(c, user_id, cid):
             return None
         c.execute("DELETE FROM collection_documents WHERE collection_id = ?", (cid,))
         c.executemany(
             "INSERT OR IGNORE INTO collection_documents VALUES (?, ?)",
-            [(cid, f) for f in set(filenames)],
+            [(cid, d) for d in set(doc_ids)],
         )
         return _collection_row(c, user_id, cid)
 
@@ -140,10 +129,10 @@ def delete_collection(user_id: str, cid: str) -> bool:
         ).rowcount > 0
 
 
-def remove_document_references(filename: str) -> None:
+def remove_document_references(doc_id: str) -> None:
     """Called when a document is deleted from the index."""
     with _conn() as c:
-        c.execute("DELETE FROM collection_documents WHERE filename = ?", (filename,))
+        c.execute("DELETE FROM collection_documents WHERE doc_id = ?", (doc_id,))
 
 
 # ---------------------------------------------------------------------------
