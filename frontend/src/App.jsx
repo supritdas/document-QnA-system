@@ -33,7 +33,10 @@ export default function App() {
     rerank: true,
     top_k: 4,
     neighbor_window: 1,
+    verify: false,
   });
+  const [showEval, setShowEval] = useState(false);
+  const [evalState, setEvalState] = useState({ busy: false, report: null, msg: "" });
   const [showSettings, setShowSettings] = useState(false);
   const [selected, setSelected] = useState([]); // filenames to restrict search to
 
@@ -106,6 +109,43 @@ export default function App() {
     }
   };
 
+  const runEval = async (kind) => {
+    setEvalState((s) => ({ ...s, busy: true, msg: "" }));
+    try {
+      let res;
+      if (kind === "generate") {
+        if (selected.length !== 1) {
+          throw new Error("Tick exactly one document to generate test cases.");
+        }
+        res = await fetch(`${API}/eval/dataset/generate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename: selected[0], n: 5 }),
+        });
+      } else {
+        res = await fetch(`${API}/eval/run`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            top_k: settings.top_k,
+            mode: settings.mode,
+            rerank: settings.rerank,
+            neighbor_window: settings.neighbor_window,
+          }),
+        });
+      }
+      if (!res.ok) throw new Error(await readError(res));
+      const data = await res.json();
+      setEvalState(
+        kind === "generate"
+          ? { busy: false, report: null, msg: `Added ${data.added} test cases.` }
+          : { busy: false, report: data, msg: "" }
+      );
+    } catch (e) {
+      setEvalState({ busy: false, report: null, msg: e.message });
+    }
+  };
+
   // ---- Chat ----------------------------------------------------------------
   const ask = async () => {
     const question = input.trim();
@@ -135,7 +175,14 @@ export default function App() {
       const data = await res.json();
       setMessages((m) => [
         ...m,
-        { role: "assistant", text: data.answer, sources: data.sources },
+        {
+          role: "assistant",
+          text: data.answer,
+          sources: data.sources,
+          confidence: data.confidence,
+          context_sufficient: data.context_sufficient,
+          verification: data.verification,
+        },
       ]);
     } catch (e) {
       setMessages((m) => [...m, { role: "assistant", text: e.message, error: true }]);
@@ -242,6 +289,40 @@ export default function App() {
                 }
               />
             </label>
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={settings.verify}
+                onChange={(e) => updateSetting("verify", e.target.checked)}
+              />
+              Verify answers (extra LLM call)
+            </label>
+          </div>
+        )}
+        <button className="link-btn" onClick={() => setShowEval((s) => !s)}>
+          🧪 Evaluation
+        </button>
+        {showEval && (
+          <div className="settings">
+            <button disabled={evalState.busy} onClick={() => runEval("generate")}>
+              Generate test cases (ticked doc)
+            </button>
+            <button disabled={evalState.busy} onClick={() => runEval("run")}>
+              {evalState.busy ? "Working…" : "Run evaluation"}
+            </button>
+            {evalState.msg && <small className="hint">{evalState.msg}</small>}
+            {evalState.report && (
+              <table className="eval-table">
+                <tbody>
+                  {Object.entries(evalState.report.summary).map(([k, v]) => (
+                    <tr key={k}>
+                      <td>{k}</td>
+                      <td>{v ?? "–"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
         )}
 
@@ -298,6 +379,24 @@ export default function App() {
                         {s}
                       </span>
                     ))}
+                  </div>
+                )}
+                {m.role === "assistant" && !m.error && m.context_sufficient === false && (
+                  <div className="flag warn">
+                    ⚠ Low-confidence retrieval: the context may not contain the answer.
+                  </div>
+                )}
+                {m.verification && m.verification.faithfulness != null && (
+                  <div className={`flag ${m.verification.hallucination_detected ? "bad" : "good"}`}>
+                    Faithfulness {Math.round(m.verification.faithfulness * 100)}%
+                    {m.verification.hallucination_detected && " · possible hallucination"}
+                    {m.verification.unsupported_claims?.length > 0 && (
+                      <ul>
+                        {m.verification.unsupported_claims.map((c, i) => (
+                          <li key={i}>{c}</li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
                 )}
               </div>
