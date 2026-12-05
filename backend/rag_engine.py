@@ -7,7 +7,7 @@ import io
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional
 
 import chromadb
@@ -272,6 +272,7 @@ class RetrievalParams:
     neighbor_window: int = NEIGHBOR_WINDOW
     doc_ids: Optional[List[str]] = None       # access/selection filter: document ids
     file_types: Optional[List[str]] = None    # metadata filter: pdf/docx/txt
+    balance_docs: bool = False                # guarantee coverage of every selected document
 
 
 def _norm_types(types: List[str]) -> List[str]:
@@ -465,20 +466,57 @@ def _expand_neighbors(chunks: List[Dict], window: int) -> List[Dict]:
             have[i] = {"id": i, "text": d, "meta": m, "score": None}
     return sorted(have.values(), key=lambda c: (c["meta"]["doc_id"], c["meta"]["chunk_index"]))
 
+MAX_BALANCED_DOCS = 6
+
+
+def _per_doc_candidates(query: str, p: RetrievalParams, doc_id: str) -> List[Dict]:
+    """Best candidates from a single document (falls back to vector search)."""
+    sub = replace(p, doc_ids=[doc_id])
+    vec = _vector_search(query, sub) if p.mode in ("hybrid", "vector") else []
+    kw = _bm25_search(query, sub) if p.mode in ("hybrid", "bm25") else []
+    fused = _rrf_fuse([(p.vector_weight, vec), (p.bm25_weight, kw)])
+    return fused or _rrf_fuse([(1.0, _vector_search(query, sub))])
+
+
+def _select_balanced(cands: List[Dict], top_k: int, doc_ids: List[str]) -> List[Dict]:
+    """Take the best chunks from each document first, then fill by overall score."""
+    per_doc = max(3, math.ceil(top_k / len(doc_ids)))
+    chosen: List[Dict] = []
+    seen = set()
+    for d in doc_ids:
+        for c in [c for c in cands if c["meta"]["doc_id"] == d][:per_doc]:
+            chosen.append(c)
+            seen.add(c["id"])
+    for c in cands:
+        if len(chosen) >= top_k:
+            break
+        if c["id"] not in seen:
+            chosen.append(c)
+            seen.add(c["id"])
+    return sorted(chosen, key=lambda c: c.get("score") or 0, reverse=True)
 
 def retrieve(question: str, p: RetrievalParams, history: Optional[List[Dict]] = None) -> Dict:
     """Full pipeline: rewrite -> vector/BM25 -> fusion -> rerank -> filter -> expand."""
     search_q = rewrite_question(question, history)
+    balanced = bool(p.balance_docs and p.doc_ids and 2 <= len(p.doc_ids) <= MAX_BALANCED_DOCS)
 
     vec = _vector_search(search_q, p) if p.mode in ("hybrid", "vector") else []
     kw = _bm25_search(search_q, p) if p.mode in ("hybrid", "bm25") else []
     cands = _rrf_fuse([(p.vector_weight, vec), (p.bm25_weight, kw)])
 
+    if balanced:  # make sure every selected document contributes candidates
+        pool = {c["id"]: c for c in cands}
+        for d in p.doc_ids:
+            for c in _per_doc_candidates(search_q, p, d)[:6]:
+                pool.setdefault(c["id"], c)
+        cands = sorted(pool.values(), key=lambda c: c["score"], reverse=True)
+
     if p.rerank:
         cands = _rerank(search_q, cands)
-        cands = [c for c in cands if c["score"] >= p.min_score]
+        if not balanced:
+            cands = [c for c in cands if c["score"] >= p.min_score]
 
-    top = cands[: p.top_k]
+    top = _select_balanced(cands, p.top_k, p.doc_ids) if balanced else cands[: p.top_k]
     return {
         "search_query": search_q,
         "top": top,
@@ -516,6 +554,9 @@ def assess_context(question: str, top: List[Dict], reranked: bool) -> Dict:
 SYSTEM_PROMPT = (
     "You are a precise document assistant. Answer the user's question using ONLY "
     "the provided context excerpts. Each excerpt is labeled with its source file. "
+    "Excerpts may come from several different documents; when the task compares or "
+    "evaluates documents against each other (for example a CV against a job description), "
+    "use the excerpts from all of them and name which document each point comes from. "
     "Earlier conversation turns are provided only to resolve references like 'it' or "
     "'that section'; never treat them as a source of facts. "
     "If the context does not contain the answer, say you could not find it in the "
@@ -545,6 +586,8 @@ def query_documents(
 
     r = retrieve(question, p, history)
     assessment = assess_context(r["search_query"], r["top"], p.rerank)
+    if p.balance_docs and r["top"]:  # user chose these documents explicitly
+        assessment = {"sufficient": True, "confidence": assessment["confidence"]}
     retrieved = [
         {
             "source": c["meta"]["source"],

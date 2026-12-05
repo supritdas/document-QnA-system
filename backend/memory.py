@@ -57,6 +57,10 @@ CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id, id);
 
 def init_db() -> None:
     with _conn() as c:
+        cols = [r["name"] for r in c.execute("PRAGMA table_info(collection_documents)")]
+        if cols and "doc_id" not in cols:
+            # Step 3 schema (filenames) is incompatible with document ids
+            c.execute("DROP TABLE collection_documents")
         c.executescript(SCHEMA)
 
 

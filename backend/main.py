@@ -184,9 +184,12 @@ def _answer(user_id: str, question: str, req: AskRequest, history: Optional[List
         return {"answer": rag_engine.NOT_FOUND, "sources": [], "retrieved": [],
                 "search_query": question, "context_sufficient": False, "confidence": 0.0}
 
+    # Balance retrieval across documents when the user picked several or uses a collection
+    balance = (bool(req.doc_ids) or scope is not None) and len(allowed) >= 2
     params = rag_engine.RetrievalParams(
         **req.model_dump(exclude={"question", "history", "verify", "doc_ids"}),
         doc_ids=sorted(allowed),
+        balance_docs=balance,
     )
     result = rag_engine.query_documents(question, params, history)
     if req.verify and result.get("context"):
