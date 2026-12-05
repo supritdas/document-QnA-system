@@ -15,6 +15,31 @@ async function readError(res) {
   }
 }
 
+// Anonymous per-browser user id (replaced by JWT login in the auth step)
+function getUserId() {
+  let id = localStorage.getItem("docqa-user");
+  if (!id) {
+    id = crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36);
+    localStorage.setItem("docqa-user", id);
+  }
+  return id;
+}
+
+const USER_ID = getUserId();
+
+function apiFetch(path, options = {}) {
+  return fetch(`${API}${path}`, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      "X-User-Id": USER_ID,
+      ...(options.headers || {}),
+    },
+  });
+}
+
+
+
 export default function App() {
   const [documents, setDocuments] = useState([]);
   const [uploading, setUploading] = useState(false);
@@ -27,6 +52,11 @@ export default function App() {
 
   const fileInputRef = useRef(null);
   const chatEndRef = useRef(null);
+
+  const [collections, setCollections] = useState([]);
+  const [activeCollection, setActiveCollection] = useState(""); // "" = no collection
+  const [conversations, setConversations] = useState([]);
+  const [activeConv, setActiveConv] = useState(null);
 
   const [settings, setSettings] = useState({
     mode: "hybrid",
@@ -45,6 +75,117 @@ export default function App() {
     setSelected((s) =>
       s.includes(filename) ? s.filter((f) => f !== filename) : [...s, filename]
     );
+
+  // ---- Collections & conversations ------------------------------------------
+  const loadCollections = useCallback(async () => {
+    try {
+      const res = await apiFetch("/collections");
+      if (res.ok) setCollections((await res.json()).collections);
+    } catch {
+      /* backend offline: loadDocuments already reports it */
+    }
+  }, []);
+
+  const loadConversations = useCallback(async () => {
+    try {
+      const res = await apiFetch(`/conversations?collection_id=${activeCollection || "none"}`);
+      if (res.ok) setConversations((await res.json()).conversations);
+    } catch {
+      /* ignore */
+    }
+  }, [activeCollection]);
+
+  useEffect(() => {
+    loadCollections();
+  }, [loadCollections]);
+
+  // Switching collection starts a fresh chat and loads that collection's history
+  useEffect(() => {
+    loadConversations();
+    setActiveConv(null);
+    setMessages([]);
+  }, [loadConversations]);
+
+  const newChat = () => {
+    setActiveConv(null);
+    setMessages([]);
+  };
+
+  const openConversation = async (id) => {
+    try {
+      const res = await apiFetch(`/conversations/${id}`);
+      if (!res.ok) throw new Error(await readError(res));
+      const conv = await res.json();
+      setActiveConv(conv.id);
+      setMessages(
+        conv.messages.map((m) => ({
+          role: m.role,
+          text: m.content,
+          sources: m.sources,
+          confidence: m.confidence,
+          context_sufficient: m.context_sufficient,
+          verification: m.verification,
+        }))
+      );
+    } catch (e) {
+      setNotice({ type: "error", text: e.message });
+    }
+  };
+
+  const deleteConversation = async (id) => {
+    if (!window.confirm("Delete this conversation?")) return;
+    await apiFetch(`/conversations/${id}`, { method: "DELETE" });
+    if (id === activeConv) newChat();
+    loadConversations();
+  };
+
+  const createCollection = async () => {
+    if (!selected.length) {
+      setNotice({ type: "error", text: "Tick the documents to include first." });
+      return;
+    }
+    const name = window.prompt("Collection name?");
+    if (!name?.trim()) return;
+    try {
+      const res = await apiFetch("/collections", {
+        method: "POST",
+        body: JSON.stringify({ name: name.trim(), filenames: selected }),
+      });
+      if (!res.ok) throw new Error(await readError(res));
+      const col = await res.json();
+      await loadCollections();
+      setSelected([]);
+      setActiveCollection(col.id);
+    } catch (e) {
+      setNotice({ type: "error", text: e.message });
+    }
+  };
+
+  const updateCollectionDocs = async () => {
+    if (!activeCollection || !selected.length) {
+      setNotice({ type: "error", text: "Tick the documents the collection should contain." });
+      return;
+    }
+    try {
+      const res = await apiFetch(`/collections/${activeCollection}/documents`, {
+        method: "PUT",
+        body: JSON.stringify({ filenames: selected }),
+      });
+      if (!res.ok) throw new Error(await readError(res));
+      setSelected([]);
+      loadCollections();
+    } catch (e) {
+      setNotice({ type: "error", text: e.message });
+    }
+  };
+
+  const deleteCollection = async () => {
+    if (!activeCollection) return;
+    if (!window.confirm("Delete this collection and its conversations?")) return;
+    await apiFetch(`/collections/${activeCollection}`, { method: "DELETE" });
+    await loadCollections();
+    setActiveCollection("");
+  };
 
   // ---- Documents -----------------------------------------------------------
   const loadDocuments = useCallback(async () => {
@@ -103,7 +244,8 @@ export default function App() {
       });
       if (!res.ok) throw new Error(await readError(res));
       await loadDocuments();
-      setSelected((s) => s.filter((f) => f !== filename));      
+      setSelected((s) => s.filter((f) => f !== filename));   
+      loadCollections();         
     } catch (e) {
       setNotice({ type: "error", text: e.message });
     }
@@ -151,24 +293,28 @@ export default function App() {
     const question = input.trim();
     if (!question || asking) return;
 
-    const history = messages
-      .filter((m) => !m.error)
-      .slice(-6)
-      .map((m) => ({ role: m.role, content: m.text }));
-
     setMessages((m) => [...m, { role: "user", text: question }]);
     setInput("");
     setAsking(true);
 
     try {
-      const res = await fetch(`${API}/ask`, {
+      let convId = activeConv;
+      if (!convId) {
+        const created = await apiFetch("/conversations", {
+          method: "POST",
+          body: JSON.stringify({ collection_id: activeCollection || null }),
+        });
+        if (!created.ok) throw new Error(await readError(created));
+        convId = (await created.json()).id;
+        setActiveConv(convId);
+      }
+
+      const res = await apiFetch(`/conversations/${convId}/ask`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           question,
           ...settings,
           sources: selected.length ? selected : null,
-          history,
         }),
       });
       if (!res.ok) throw new Error(await readError(res));
@@ -184,6 +330,7 @@ export default function App() {
           verification: data.verification,
         },
       ]);
+      loadConversations();
     } catch (e) {
       setMessages((m) => [...m, { role: "assistant", text: e.message, error: true }]);
     } finally {
