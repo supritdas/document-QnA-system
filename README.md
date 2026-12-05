@@ -75,6 +75,32 @@ Open http://localhost:5173
 | DELETE | `/documents/{filename}` | Remove a file and all its chunks                     |
 | POST   | `/ask`                  | `{"question": "...", "top_k": 4}` returns answer + sources |
 
+### Authentication
+
+| Variable             | Default  | Purpose                                         |
+|----------------------|----------|-------------------------------------------------|
+| `JWT_SECRET`         | required | 32+ char signing key (`secrets.token_hex(32)`)  |
+| `JWT_EXPIRE_MINUTES` | `720`    | Token lifetime                                  |
+| `ALLOW_REGISTRATION` | `true`   | Allow self-registration (role `user`)           |
+| `ADMIN_USERNAME`     | none     | Admin account created on first start           |
+| `ADMIN_PASSWORD`     | required with admin | Admin password (8+ chars)             |
+
+Roles: `user` (own and shared documents) and `admin` (manage all documents and users, run evaluations).
+Document permissions: `owner` (full), `write` (read + delete), `read` (ask only). Admins search only documents they own or were granted.
+
+| Method | Endpoint                                  | Description                          |
+|--------|-------------------------------------------|--------------------------------------|
+| POST   | `/auth/register`, `/auth/login`           | Returns `access_token` + user        |
+| GET    | `/auth/me`                                | Current user                         |
+| GET    | `/documents?scope=mine\|all`              | Accessible documents (`all`: admin)  |
+| DELETE | `/documents/{doc_id}`                     | Owner, admin, or `write` grantee     |
+| GET    | `/documents/{doc_id}/permissions`         | List grants (owner/admin)            |
+| PUT    | `/documents/{doc_id}/permissions`         | `{"username", "permission"}`         |
+| DELETE | `/documents/{doc_id}/permissions/{user}`  | Revoke access                        |
+| GET/POST/PUT | `/admin/users`, `/admin/users/{id}` | List, create, change role/active     |
+
+All endpoints except `/` and `/auth/*` require `Authorization: Bearer <token>`.
+
 ## Configuration (`backend/.env`)
 
 | Variable            | Default                                   | Purpose                                        |                    
