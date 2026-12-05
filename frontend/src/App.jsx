@@ -111,20 +111,24 @@ export default function App() {
     const question = input.trim();
     if (!question || asking) return;
 
+    const history = messages
+      .filter((m) => !m.error)
+      .slice(-6)
+      .map((m) => ({ role: m.role, content: m.text }));
+
     setMessages((m) => [...m, { role: "user", text: question }]);
     setInput("");
     setAsking(true);
 
     try {
       const res = await fetch(`${API}/ask`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           question,
           ...settings,
           sources: selected.length ? selected : null,
-          history: messages
-            .filter((m) => !m.error)
-            .slice(-6)
-            .map((m) => ({ role: m.role, content: m.text })),
+          history,
         }),
       });
       if (!res.ok) throw new Error(await readError(res));
@@ -133,7 +137,7 @@ export default function App() {
         ...m,
         { role: "assistant", text: data.answer, sources: data.sources },
       ]);
-    } catch (e) { 
+    } catch (e) {
       setMessages((m) => [...m, { role: "assistant", text: e.message, error: true }]);
     } finally {
       setAsking(false);
