@@ -96,6 +96,30 @@ Open http://localhost:5173
 
 Frontend: set `VITE_API_URL` in `frontend/.env` if the backend is not at `http://localhost:8000`.
 
+### Evaluation settings (`backend/.env`)
+
+| Variable                         | Default                   | Purpose                                      |
+|----------------------------------|---------------------------|----------------------------------------------|
+| `INSUFFICIENT_CONTEXT_THRESHOLD` | `0.02`                    | Reranker score below this flags low context  |
+| `MIN_QUERY_OVERLAP`              | `0.3`                     | Same check when reranking is off             |
+| `REFUSE_ON_INSUFFICIENT`         | `false`                   | Skip the LLM call when context is insufficient |
+| `JUDGE_MODEL`                    | `llama-3.3-70b-versatile` | Model used for judging                       |
+| `FAITHFULNESS_THRESHOLD`         | `0.7`                     | Below this, a hallucination is flagged       |
+
+### Evaluation endpoints
+
+| Method | Endpoint                 | Description                                    |
+|--------|--------------------------|------------------------------------------------|
+| GET    | `/eval/dataset`          | List test cases                                |
+| POST   | `/eval/dataset`          | Add a test case                                |
+| DELETE | `/eval/dataset/{id}`     | Delete a test case                             |
+| POST   | `/eval/dataset/generate` | Auto-generate cases from an indexed document   |
+| POST   | `/eval/run`              | Run evaluation and save the report             |
+| GET    | `/eval/runs`             | List past runs                                 |
+| GET    | `/eval/runs/{run_id}`    | Full report for one run                        |
+
+Optional RAGAS run: `pip install -r requirements-eval.txt && python ragas_eval.py --limit 5`
+
 ## Troubleshooting
 
 - **"Cannot reach backend"**: confirm uvicorn is running on port 8000 and the frontend on port 5173 (CORS allow-list).
