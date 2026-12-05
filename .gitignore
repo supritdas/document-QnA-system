@@ -26,3 +26,5 @@ Thumbs.db
 *.zip
 
 backend/eval_results/
+
+backend/chat.db
