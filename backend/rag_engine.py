@@ -52,6 +52,10 @@ NEIGHBOR_WINDOW = int(os.getenv("NEIGHBOR_WINDOW", 1))
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt"}
 
+INSUFFICIENT_THRESHOLD = float(os.getenv("INSUFFICIENT_CONTEXT_THRESHOLD", 0.02))
+MIN_QUERY_OVERLAP = float(os.getenv("MIN_QUERY_OVERLAP", 0.3))
+REFUSE_ON_INSUFFICIENT = _env_bool("REFUSE_ON_INSUFFICIENT", False)
+
 
 # ---------------------------------------------------------------------------
 # Text extraction
@@ -475,6 +479,30 @@ def retrieve(question: str, p: RetrievalParams, history: Optional[List[Dict]] = 
         "top": top,
         "context": _expand_neighbors(top, p.neighbor_window),
     }
+    
+
+# ---------------------------------------------------------------------------
+# Insufficient-context detection
+# ---------------------------------------------------------------------------
+_STOPWORDS = {
+    "the", "and", "for", "are", "was", "were", "what", "which", "who", "whom",
+    "how", "why", "when", "where", "does", "did", "has", "have", "had", "can",
+    "this", "that", "these", "those", "with", "from", "about", "into", "than",
+    "then", "there", "their", "them", "you", "your", "its", "not", "any", "all",
+}
+
+
+def assess_context(question: str, top: List[Dict], reranked: bool) -> Dict:
+    """Heuristic check of whether retrieved chunks can support an answer."""
+    if not top:
+        return {"sufficient": False, "confidence": 0.0}
+    if reranked:
+        best = max(c["score"] for c in top)
+        return {"sufficient": best >= INSUFFICIENT_THRESHOLD, "confidence": round(best, 4)}
+    q_terms = {t for t in _tokenize(question) if len(t) > 2 and t not in _STOPWORDS}
+    ctx_terms = set(_tokenize(" ".join(c["text"] for c in top)))
+    overlap = len(q_terms & ctx_terms) / len(q_terms) if q_terms else 1.0
+    return {"sufficient": overlap >= MIN_QUERY_OVERLAP, "confidence": round(overlap, 4)}
 
 
 # ---------------------------------------------------------------------------
@@ -495,15 +523,17 @@ def query_documents(
     params: Optional[RetrievalParams] = None,
     history: Optional[List[Dict]] = None,
 ) -> Dict:
-    """Retrieve relevant chunks and ask Groq. Returns answer, sources, retrieved chunks."""
+    """Retrieve relevant chunks and ask Groq. Returns answer, sources, retrieval details."""
     p = params or RetrievalParams()
     client = _groq_client()
 
     if get_collection().count() == 0:
         return {"answer": "No documents indexed yet. Upload a file first.",
-                "sources": [], "retrieved": [], "search_query": question}
+                "sources": [], "retrieved": [], "search_query": question,
+                "context_sufficient": False, "confidence": 0.0, "context": ""}
 
     r = retrieve(question, p, history)
+    assessment = assess_context(r["search_query"], r["top"], p.rerank)
     retrieved = [
         {
             "source": c["meta"]["source"],
@@ -513,9 +543,16 @@ def query_documents(
         }
         for c in r["top"]
     ]
-    if not r["top"]:
-        return {"answer": NOT_FOUND, "sources": [], "retrieved": [],
-                "search_query": r["search_query"]}
+    base = {
+        "retrieved": retrieved,
+        "search_query": r["search_query"],
+        "context_sufficient": assessment["sufficient"],
+        "confidence": assessment["confidence"],
+        "context": "",
+    }
+
+    if not r["top"] or (REFUSE_ON_INSUFFICIENT and not assessment["sufficient"]):
+        return {**base, "answer": NOT_FOUND, "sources": []}
 
     context = "\n\n".join(
         f"[Source: {c['meta']['source']} | chunk {c['meta']['chunk_index']}]\n{c['text']}"
@@ -532,10 +569,10 @@ def query_documents(
         ],
     )
     return {
+        **base,
         "answer": completion.choices[0].message.content.strip(),
         "sources": sources,
-        "retrieved": retrieved,
-        "search_query": r["search_query"],
+        "context": context,
     }
     
     
