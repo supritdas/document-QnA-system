@@ -246,3 +246,36 @@ body {
 .flag.warn { background: #fffbeb; color: #b45309; }
 .flag.good { background: #ecfdf3; color: var(--ok); }
 .flag.bad { background: #fef2f2; color: var(--danger); }
+
+
+.select {
+  width: 100%;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 0.85rem;
+  background: var(--panel);
+}
+
+.btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.mini-btn {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: none;
+  border-radius: 6px;
+  padding: 5px 9px;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mini-btn.danger { background: #fef2f2; color: var(--danger); }
+
+.section-head { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; }
+
+.conv-list { max-height: 200px; overflow-y: auto; }
+.conv-item { cursor: pointer; }
+.conv-item:hover { background: var(--accent-soft); }
+.conv-item.active { border-color: var(--accent); background: var(--accent-soft); }
+.conv-item .doc-name { flex: 1; }
