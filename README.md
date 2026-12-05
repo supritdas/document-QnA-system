@@ -96,6 +96,26 @@ Open http://localhost:5173
 
 Frontend: set `VITE_API_URL` in `frontend/.env` if the backend is not at `http://localhost:8000`.
 
+### Conversational memory
+
+| Variable       | Default | Purpose                                     |
+|----------------|---------|---------------------------------------------|
+| `MEMORY_TURNS` | `6`     | Past exchanges sent to the LLM per question |
+
+Conversations and collections are stored in `backend/chat.db` (SQLite), scoped by the `X-User-Id` header.
+
+| Method | Endpoint                             | Description                                      |
+|--------|--------------------------------------|--------------------------------------------------|
+| POST   | `/collections`                       | Create a collection from filenames               |
+| GET    | `/collections`                       | List your collections                            |
+| PUT    | `/collections/{id}/documents`        | Replace a collection's documents                 |
+| DELETE | `/collections/{id}`                  | Delete a collection and its conversations        |
+| POST   | `/conversations`                     | Start a conversation (optional `collection_id`)  |
+| GET    | `/conversations?collection_id=`      | List (`none` = no collection)                    |
+| GET    | `/conversations/{id}`                | Full message history                             |
+| DELETE | `/conversations/{id}`                | Delete a conversation                            |
+| POST   | `/conversations/{id}/ask`            | Ask with memory; saves both messages             |
+
 ### Evaluation settings (`backend/.env`)
 
 | Variable                         | Default                   | Purpose                                      |
