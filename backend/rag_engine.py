@@ -571,11 +571,16 @@ SYSTEM_PROMPT = (
     "Excerpts may come from several different documents; when the task compares or "
     "evaluates documents against each other (for example a CV against a job description), "
     "use the excerpts from all of them and name which document each point comes from. "
-    "When you state a fact, cite its source like (file.pdf, p. 3) if a page is given. "
     "Earlier conversation turns are provided only to resolve references like 'it' or "
     "'that section'; never treat them as a source of facts. "
     "If the context does not contain the answer, say you could not find it in the "
-    "uploaded documents. Be concise."
+    "uploaded documents.\n\n"
+    "FORMAT: Write clean, scannable Markdown. Start with a one-sentence direct answer or "
+    "verdict. Then use short sections with '## ' headings (for example Matched, Partial, "
+    "Missing) and bullet lists with **bold** key terms. Use a table only for a compact "
+    "side-by-side comparison: at most 3 columns, short cell text, no long quotes. "
+    "Cite sources as (file.pdf, p. 3) only when a page number is given; never mention "
+    "chunk numbers. End comparisons with a short '## Conclusion'. Be concise."
 )
 
 NOT_FOUND = "I could not find relevant information in the uploaded documents."
