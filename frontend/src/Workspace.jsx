@@ -3,6 +3,7 @@ import { apiFetch, readError } from "./api.js";
 import AdminPanel from "./AdminPanel.jsx";
 import ShareDialog from "./ShareDialog.jsx";
 import DocInfoDialog from "./DocInfoDialog.jsx";
+import Markdown from "./Markdown.jsx";
 
 const canDelete = (d) => ["owner", "admin", "write"].includes(d.access);
 const canShare = (d) => ["owner", "admin"].includes(d.access);
@@ -615,7 +616,11 @@ export default function Workspace({ user, onLogout }) {
           {messages.map((m, i) => (
             <div key={i} className={`msg ${m.role} ${m.error ? "error" : ""}`}>
               <div className="bubble">
-                <p>{m.text}</p>
+                {m.role === "assistant" && !m.error ? (
+                  <Markdown text={m.text} />
+                ) : (
+                  <p>{m.text}</p>
+                )}
                 {(m.citations?.length > 0 || m.sources?.length > 0) && (
                   <div className="sources">
                     <small>Sources:</small>

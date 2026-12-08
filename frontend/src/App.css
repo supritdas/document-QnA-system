@@ -395,3 +395,84 @@ body {
 }
 
 .modal-head h3 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- Markdown answers ---------- */
+.msg { min-width: 0; }
+.bubble { min-width: 0; }
+.msg.assistant .bubble { max-width: min(900px, 100%); }
+
+.md { font-size: 0.95rem; line-height: 1.6; overflow-wrap: anywhere; }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+
+.bubble .md p { margin: 0 0 0.75em; white-space: normal; }
+.md strong { font-weight: 650; }
+
+.md h1, .md h2, .md h3, .md h4 {
+  margin: 1.1em 0 0.4em;
+  line-height: 1.3;
+  color: var(--text);
+}
+.md h1 { font-size: 1.15rem; }
+.md h2 { font-size: 1.05rem; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+.md h3 { font-size: 0.98rem; }
+.md h4 { font-size: 0.92rem; }
+
+.md ul, .md ol { margin: 0 0 0.75em; padding-left: 1.4em; }
+.md li { margin: 0.25em 0; }
+.md li > p { margin: 0; }
+.md li::marker { color: var(--accent); }
+
+.md hr { border: none; border-top: 1px solid var(--border); margin: 1em 0; }
+
+.md blockquote {
+  margin: 0 0 0.75em;
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 0 8px 8px 0;
+  color: var(--text);
+}
+.md blockquote p:last-child { margin-bottom: 0; }
+
+.md code {
+  background: #f1f2f7;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 0.85em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.md pre {
+  background: #1f2430;
+  color: #e8eaf2;
+  padding: 12px 14px;
+  border-radius: 10px;
+  overflow-x: auto;
+  margin: 0 0 0.75em;
+}
+.md pre code { background: none; padding: 0; color: inherit; }
+
+.md a { color: var(--accent); text-decoration: none; }
+.md a:hover { text-decoration: underline; }
+
+.md-table-wrap {
+  overflow-x: auto;
+  margin: 0 0 0.9em;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.md table { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
+.md th, .md td {
+  padding: 8px 12px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+.md th {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.md tr:last-child td { border-bottom: none; }
+.md tbody tr:nth-child(even) td { background: #fafbfe; }
