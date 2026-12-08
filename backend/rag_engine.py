@@ -3,19 +3,19 @@ rag_engine.py
 Core RAG utilities: text extraction, chunking, embeddings, vector store, LLM query.
 """
 
-import io
+
 import math
 import os
 import re
+import json
 from dataclasses import dataclass, replace
 from typing import Dict, List, Optional
 
 import chromadb
 from chromadb.config import Settings
-from docx import Document
+import ingest
 from dotenv import load_dotenv
 from groq import Groq
-from pypdf import PdfReader
 from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
@@ -50,62 +50,14 @@ RERANK_MODEL = os.getenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
 MIN_SCORE = float(os.getenv("MIN_SCORE", 0.0))
 NEIGHBOR_WINDOW = int(os.getenv("NEIGHBOR_WINDOW", 1))
 
-SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+SUPPORTED_EXTENSIONS = ingest.SUPPORTED_EXTENSIONS
+EXTRACT_MAX_CHARS = int(os.getenv("EXTRACT_MAX_CHARS", 8000))
 
 INSUFFICIENT_THRESHOLD = float(os.getenv("INSUFFICIENT_CONTEXT_THRESHOLD", 0.02))
 MIN_QUERY_OVERLAP = float(os.getenv("MIN_QUERY_OVERLAP", 0.3))
 REFUSE_ON_INSUFFICIENT = _env_bool("REFUSE_ON_INSUFFICIENT", False)
 
 MEMORY_TURNS = int(os.getenv("MEMORY_TURNS", 6))
-
-
-# ---------------------------------------------------------------------------
-# Text extraction
-# ---------------------------------------------------------------------------
-def extract_text_from_pdf(file_bytes: bytes) -> str:
-    """Extract text from all pages of a PDF."""
-    reader = PdfReader(io.BytesIO(file_bytes))
-    pages = [(page.extract_text() or "") for page in reader.pages]
-    return "\n".join(pages)
-
-
-def extract_text_from_docx(file_bytes: bytes) -> str:
-    """Extract paragraph text (and table cell text) from a DOCX file."""
-    doc = Document(io.BytesIO(file_bytes))
-    parts = [p.text for p in doc.paragraphs if p.text.strip()]
-    for table in doc.tables:
-        for row in table.rows:
-            row_text = " | ".join(cell.text.strip() for cell in row.cells)
-            if row_text.strip():
-                parts.append(row_text)
-    return "\n".join(parts)
-
-
-def extract_text_from_txt(file_bytes: bytes) -> str:
-    """Decode a plain-text file, trying UTF-8 first, then Latin-1."""
-    try:
-        return file_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        return file_bytes.decode("latin-1", errors="ignore")
-
-
-def extract_text(filename: str, file_bytes: bytes) -> str:
-    """Dispatch to the correct extractor based on file extension."""
-    ext = os.path.splitext(filename)[1].lower()
-    if ext not in SUPPORTED_EXTENSIONS:
-        raise ValueError(
-            f"Unsupported file type '{ext}'. Supported: {sorted(SUPPORTED_EXTENSIONS)}"
-        )
-
-    extractors = {
-        ".pdf": extract_text_from_pdf,
-        ".docx": extract_text_from_docx,
-        ".txt": extract_text_from_txt,
-    }
-    text = extractors[ext](file_bytes).strip()
-    if not text:
-        raise ValueError(f"No extractable text found in '{filename}'.")
-    return text
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +126,38 @@ def chunk_text(
 
     return chunks
 
+def chunk_table(md: str, max_chars: int = CHUNK_SIZE * 2) -> List[str]:
+    """Keep a table whole when possible; otherwise split by rows, repeating the header."""
+    if len(md) <= max_chars:
+        return [md]
+    lines = md.split("\n")
+    header, body = lines[:2], lines[2:]
+    head_len = len("\n".join(header))
+    out, cur, size = [], [], head_len
+    for line in body:
+        if cur and size + len(line) > max_chars:
+            out.append("\n".join(header + cur))
+            cur, size = [], head_len
+        cur.append(line)
+        size += len(line) + 1
+    if cur:
+        out.append("\n".join(header + cur))
+    return out
+
+
+def build_chunks(parsed: "ingest.ParsedDocument") -> List[Dict]:
+    """Chunk page by page (keeps page numbers); tables become their own chunks."""
+    out: List[Dict] = []
+    for page in parsed.pages:
+        base = {"page": page.number, "ocr": page.ocr}
+        if page.text.strip():
+            for piece in chunk_text(page.text):
+                out.append({"text": piece, "content_type": "text", **base})
+        for table in page.tables:
+            for piece in chunk_table(table):
+                out.append({"text": piece, "content_type": "table", **base})
+    return out
+
 
 # ---------------------------------------------------------------------------
 # Embeddings & vector store (lazy singletons so imports stay fast)
@@ -214,35 +198,43 @@ def embed_texts(texts: List[str]) -> List[List[float]]:
 # Indexing & document management
 # ---------------------------------------------------------------------------
 def process_and_index(filename: str, file_bytes: bytes, doc_id: str, owner_id: str) -> Dict:
-    """Extract -> chunk -> embed -> store. Re-indexing a doc_id replaces its old chunks."""
-    text = extract_text(filename, file_bytes)
-    chunks = chunk_text(text)
+    """Parse (OCR if needed) -> chunk -> embed -> store. Re-indexing a doc_id replaces it."""
+    parsed = ingest.parse_document(filename, file_bytes)
+    chunks = build_chunks(parsed)
     if not chunks:
         raise ValueError(f"'{filename}' produced no chunks.")
 
     collection = get_collection()
     collection.delete(where={"doc_id": doc_id})  # replace any old version
 
-    embeddings = embed_texts(chunks)
-    file_type = os.path.splitext(filename)[1].lower().lstrip(".")
+    embeddings = embed_texts([c["text"] for c in chunks])
+    file_type = parsed.metadata["file_type"]
     ids = [f"{doc_id}::{i}" for i in range(len(chunks))]
-    metadatas = [
-        {"source": filename, "doc_id": doc_id, "owner_id": owner_id,
-         "chunk_index": i, "file_type": file_type}
-        for i in range(len(chunks))
-    ]
+    metadatas = []
+    for i, c in enumerate(chunks):
+        m = {
+            "source": filename, "doc_id": doc_id, "owner_id": owner_id,
+            "chunk_index": i, "file_type": file_type,
+            "content_type": c["content_type"], "ocr": c["ocr"],
+        }
+        if c["page"] is not None:
+            m["page"] = c["page"]
+        metadatas.append(m)
 
     batch = 500
     for start in range(0, len(chunks), batch):
         end = start + batch
         collection.add(
             ids=ids[start:end],
-            documents=chunks[start:end],
+            documents=[c["text"] for c in chunks[start:end]],
             embeddings=embeddings[start:end],
             metadatas=metadatas[start:end],
         )
     _invalidate_bm25()
-    return {"doc_id": doc_id, "filename": filename, "chunks": len(chunks), "file_type": file_type}
+    return {
+        "doc_id": doc_id, "filename": filename, "chunks": len(chunks),
+        "file_type": file_type, "metadata": parsed.metadata,
+    }
 
 
 def delete_document(doc_id: str) -> int:
@@ -551,16 +543,39 @@ def assess_context(question: str, top: List[Dict], reranked: bool) -> Dict:
 # ---------------------------------------------------------------------------
 # RAG query
 # ---------------------------------------------------------------------------
+def _label(m: Dict) -> str:
+    """Context header for one chunk: source, page, and table marker."""
+    parts = [f"Source: {m['source']}"]
+    if m.get("page") is not None:
+        parts.append(f"page {m['page']}")
+    parts.append(f"chunk {m['chunk_index']}")
+    if m.get("content_type") == "table":
+        parts.append("table")
+    return "[" + " | ".join(parts) + "]"
+
+
+def _citations(top: List[Dict]) -> List[Dict]:
+    """[{source, pages}] for the retrieved chunks, in retrieval order."""
+    cites: Dict[str, set] = {}
+    for c in top:
+        pages = cites.setdefault(c["meta"]["source"], set())
+        if c["meta"].get("page") is not None:
+            pages.add(c["meta"]["page"])
+    return [{"source": s, "pages": sorted(p)} for s, p in cites.items()]
+
+
 SYSTEM_PROMPT = (
     "You are a precise document assistant. Answer the user's question using ONLY "
-    "the provided context excerpts. Each excerpt is labeled with its source file. "
+    "the provided context excerpts. Each excerpt is labeled with its source file and, "
+    "when known, its page number; excerpts marked 'table' are markdown tables. "
     "Excerpts may come from several different documents; when the task compares or "
     "evaluates documents against each other (for example a CV against a job description), "
     "use the excerpts from all of them and name which document each point comes from. "
+    "When you state a fact, cite its source like (file.pdf, p. 3) if a page is given. "
     "Earlier conversation turns are provided only to resolve references like 'it' or "
     "'that section'; never treat them as a source of facts. "
     "If the context does not contain the answer, say you could not find it in the "
-    "uploaded documents. Be concise, and mention source filenames when relevant."
+    "uploaded documents. Be concise."
 )
 
 NOT_FOUND = "I could not find relevant information in the uploaded documents."
@@ -571,27 +586,30 @@ def query_documents(
     params: Optional[RetrievalParams] = None,
     history: Optional[List[Dict]] = None,
 ) -> Dict:
-    """Retrieve relevant chunks and ask Groq. Returns answer, sources, retrieval details."""
+    """Retrieve relevant chunks and ask Groq. Returns answer, sources, citations, details."""
     p = params or RetrievalParams()
     if p.doc_ids is not None and not p.doc_ids:  # user has no accessible documents
-        return {"answer": NOT_FOUND, "sources": [], "retrieved": [],
+        return {"answer": NOT_FOUND, "sources": [], "citations": [], "retrieved": [],
                 "search_query": question, "context_sufficient": False,
                 "confidence": 0.0, "context": ""}
     client = _groq_client()
 
     if get_collection().count() == 0:
         return {"answer": "No documents indexed yet. Upload a file first.",
-                "sources": [], "retrieved": [], "search_query": question,
+                "sources": [], "citations": [], "retrieved": [], "search_query": question,
                 "context_sufficient": False, "confidence": 0.0, "context": ""}
 
     r = retrieve(question, p, history)
     assessment = assess_context(r["search_query"], r["top"], p.rerank)
     if p.balance_docs and r["top"]:  # user chose these documents explicitly
         assessment = {"sufficient": True, "confidence": assessment["confidence"]}
+
     retrieved = [
         {
             "source": c["meta"]["source"],
             "chunk_index": c["meta"]["chunk_index"],
+            "page": c["meta"].get("page"),
+            "content_type": c["meta"].get("content_type"),
             "score": round(c["score"], 4) if c.get("score") is not None else None,
             "text": c["text"],
         }
@@ -602,16 +620,14 @@ def query_documents(
         "search_query": r["search_query"],
         "context_sufficient": assessment["sufficient"],
         "confidence": assessment["confidence"],
+        "citations": _citations(r["top"]),
         "context": "",
     }
 
     if not r["top"] or (REFUSE_ON_INSUFFICIENT and not assessment["sufficient"]):
-        return {**base, "answer": NOT_FOUND, "sources": []}
+        return {**base, "answer": NOT_FOUND, "sources": [], "citations": []}
 
-    context = "\n\n".join(
-        f"[Source: {c['meta']['source']} | chunk {c['meta']['chunk_index']}]\n{c['text']}"
-        for c in r["context"]
-    )
+    context = "\n\n".join(f"{_label(c['meta'])}\n{c['text']}" for c in r["context"])
     sources = list(dict.fromkeys(c["meta"]["source"] for c in r["top"]))
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -628,7 +644,41 @@ def query_documents(
         "sources": sources,
         "context": context,
     }
-    
+
+
+# ---------------------------------------------------------------------------
+# LLM key-information extraction (on demand, one call per document)
+# ---------------------------------------------------------------------------
+EXTRACT_PROMPT = (
+    "Extract structured information from the document text. Return ONLY JSON with keys: "
+    '"document_type" (e.g. invoice, resume, contract, report, letter), "title" (string or null), '
+    '"summary" (max 2 sentences), "people" (list of names), "organizations" (list), '
+    '"dates" (list), "amounts" (list of strings with currency), '
+    '"key_facts" (list of up to 8 short strings). '
+    "Use only information present in the text; use null or [] when absent."
+)
+
+
+def extract_structured_info(doc_id: str) -> Dict:
+    data = get_collection().get(where={"doc_id": doc_id}, include=["documents", "metadatas"])
+    pairs = sorted(zip(data["metadatas"], data["documents"]), key=lambda x: x[0]["chunk_index"])
+    text = "\n\n".join(d for _, d in pairs)[:EXTRACT_MAX_CHARS]
+    if not text.strip():
+        raise ValueError("Document not found in the index.")
+    resp = _groq_client().chat.completions.create(
+        model=GROQ_MODEL,
+        temperature=0,
+        max_tokens=700,
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": EXTRACT_PROMPT},
+            {"role": "user", "content": text},
+        ],
+    )
+    try:
+        return json.loads(resp.choices[0].message.content)
+    except json.JSONDecodeError:
+        return {}
     
 # ---------------------------------------------------------------------------
 # Quick manual test:  python rag_engine.py
