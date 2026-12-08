@@ -166,6 +166,28 @@ Conversations and collections are stored in `backend/chat.db` (SQLite), scoped b
 
 Optional RAGAS run: `pip install -r requirements-eval.txt && python ragas_eval.py --limit 5`
 
+### OCR and document processing
+
+Requires the Tesseract program (Windows: UB-Mannheim installer) plus `pip install -r requirements.txt`.
+
+| Variable            | Default | Purpose                                              |
+|---------------------|---------|------------------------------------------------------|
+| `OCR_MODE`          | `auto`  | `auto` (OCR pages with no text), `always`, or `off`  |
+| `OCR_LANG`          | `eng`   | Tesseract languages, e.g. `eng+hin`                  |
+| `OCR_DPI`           | `200`   | Render resolution for scanned PDF pages              |
+| `OCR_MAX_PAGES`     | `30`    | Max pages OCR'd per document                         |
+| `OCR_MIN_CHARS`     | `30`    | Text length below which a PDF page is treated as scanned |
+| `EXTRACT_TABLES`    | `true`  | Detect tables in PDFs and DOCX                       |
+| `TESSERACT_CMD`     | auto    | Full path to `tesseract.exe` if not on PATH          |
+| `EXTRACT_MAX_CHARS` | `8000`  | Text sent to the LLM for key-info extraction         |
+
+Supported: `.pdf` (text and scanned), `.docx`, `.txt`, `.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.bmp`, `.webp`.
+
+| Method | Endpoint                     | Description                                         |
+|--------|------------------------------|-----------------------------------------------------|
+| GET    | `/documents/{id}/info`       | Title, author, pages, OCR pages, tables, entities   |
+| POST   | `/documents/{id}/extract`    | AI key-info extraction (one Groq call, cached)      |
+
 ## Troubleshooting
 
 - **"Cannot reach backend"**: confirm uvicorn is running on port 8000 and the frontend on port 5173 (CORS allow-list).
