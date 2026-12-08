@@ -6,7 +6,7 @@ Access levels: owner > admin (role) > write > read.
   write : read + delete
   owner/admin : read + delete + share
 """
-
+import json
 from typing import Dict, List, Optional
 
 import db
@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS document_permissions (
 def init_db() -> None:
     with db.conn() as c:
         c.executescript(SCHEMA)
+        cols = [r["name"] for r in c.execute("PRAGMA table_info(documents)")]
+        if "metadata" not in cols:
+            c.execute("ALTER TABLE documents ADD COLUMN metadata TEXT")
 
 
 # ---------------------------------------------------------------------------
@@ -59,15 +62,36 @@ def find_owned(owner_id: str, filename: str) -> Optional[Dict]:
     return dict(row) if row else None
 
 
-def upsert_document(doc_id: str, owner_id: str, filename: str, chunks: int, file_type: str) -> None:
+def _load_meta(raw: Optional[str]) -> Dict:
+    try:
+        return json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def upsert_document(doc_id: str, owner_id: str, filename: str, chunks: int,
+                    file_type: str, metadata: Optional[Dict] = None) -> None:
     with db.conn() as c:
         c.execute(
-            "INSERT INTO documents (id, owner_id, filename, chunks, file_type, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
+            "INSERT INTO documents (id, owner_id, filename, chunks, file_type, created_at, metadata) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET chunks = excluded.chunks, "
-            "file_type = excluded.file_type, created_at = excluded.created_at",
-            (doc_id, owner_id, filename, chunks, file_type, db.now()),
+            "file_type = excluded.file_type, created_at = excluded.created_at, "
+            "metadata = excluded.metadata",
+            (doc_id, owner_id, filename, chunks, file_type, db.now(), json.dumps(metadata or {})),
         )
+
+
+def get_metadata(doc_id: str) -> Dict:
+    with db.conn() as c:
+        row = c.execute("SELECT metadata FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    return _load_meta(row["metadata"]) if row else {}
+
+
+def set_metadata(doc_id: str, metadata: Dict) -> None:
+    with db.conn() as c:
+        c.execute("UPDATE documents SET metadata = ? WHERE id = ?",
+                  (json.dumps(metadata), doc_id))
 
 
 def delete_document_record(doc_id: str) -> None:
@@ -98,7 +122,8 @@ def access_level(user: Dict, doc_id: str) -> Optional[str]:
 def list_documents(user: Dict, include_all: bool = False) -> List[Dict]:
     """Owned + shared documents. Admins may pass include_all to manage every document."""
     sql = """
-    SELECT d.id, d.filename, d.chunks, d.file_type, d.created_at, u.username AS owner,
+    SELECT d.id, d.filename, d.chunks, d.file_type, d.created_at, d.metadata,
+           u.username AS owner,
            CASE WHEN d.owner_id = :uid THEN 'owner'
                 WHEN :admin = 1 THEN 'admin'
                 ELSE p.permission END AS access
@@ -111,7 +136,13 @@ def list_documents(user: Dict, include_all: bool = False) -> List[Dict]:
     is_admin = user["role"] == "admin"
     args = {"uid": user["id"], "admin": int(is_admin), "all": int(include_all and is_admin)}
     with db.conn() as c:
-        return [dict(r) for r in c.execute(sql, args)]
+        rows = [dict(r) for r in c.execute(sql, args)]
+    for r in rows:
+        meta = _load_meta(r.pop("metadata"))
+        r["page_count"] = meta.get("page_count")
+        r["ocr_pages"] = meta.get("ocr_pages", 0)
+        r["table_count"] = meta.get("table_count", 0)
+    return rows
 
 
 def readable_doc_ids(user_id: str) -> List[str]:

@@ -74,9 +74,16 @@ class AskRequest(BaseModel):
     verify: bool = False
 
 
+class Citation(BaseModel):
+    source: str
+    pages: List[int] = []
+
+
 class RetrievedChunk(BaseModel):
     source: str
     chunk_index: int
+    page: Optional[int] = None
+    content_type: Optional[str] = None
     score: Optional[float] = None
     text: str
 
@@ -84,6 +91,7 @@ class RetrievedChunk(BaseModel):
 class AskResponse(BaseModel):
     answer: str
     sources: List[str]
+    citations: List[Citation] = []
     retrieved: List[RetrievedChunk] = []
     search_query: Optional[str] = None
     context_sufficient: Optional[bool] = None
@@ -121,7 +129,7 @@ def _require_access(user: dict, doc_id: str, levels: tuple) -> str:
 
 @app.post("/upload")
 def upload(files: List[UploadFile] = File(...), user: dict = Depends(auth.current_user)):
-    """Upload and index one or more files into the caller's own library."""
+    """Upload and index files (PDF, DOCX, TXT, images). Scanned content is OCR'd."""
     indexed, errors = [], []
 
     for f in files:
@@ -135,11 +143,18 @@ def upload(files: List[UploadFile] = File(...), user: dict = Depends(auth.curren
             existing = access.find_owned(user["id"], name)
             doc_id = existing["id"] if existing else uuid.uuid4().hex
             info = rag_engine.process_and_index(name, data, doc_id, user["id"])
-            access.upsert_document(doc_id, user["id"], name, info["chunks"], info["file_type"])
-            indexed.append({"id": doc_id, "filename": name, "chunks": info["chunks"]})
+            meta = info["metadata"]
+            access.upsert_document(
+                doc_id, user["id"], name, info["chunks"], info["file_type"], meta
+            )
+            indexed.append({
+                "id": doc_id, "filename": name, "chunks": info["chunks"],
+                "pages": meta.get("page_count"), "ocr_pages": meta.get("ocr_pages", 0),
+                "tables": meta.get("table_count", 0), "warnings": meta.get("warnings", []),
+            })
         except ValueError as e:
             errors.append({"filename": name or "unknown", "error": str(e)})
-        except Exception as e:  # corrupt PDFs, etc.
+        except Exception as e:  # corrupt files, missing Tesseract, etc.
             errors.append({"filename": name or "unknown", "error": f"Processing failed: {e}"})
 
     if not indexed and errors:
@@ -426,7 +441,8 @@ def conversation_ask(conv_id: str, req: AskRequest, user: str = Depends(current_
     memory.add_message(user, conv_id, "user", question)
     memory.add_message(
         user, conv_id, "assistant", result["answer"],
-        {k: result.get(k) for k in ("sources", "confidence", "context_sufficient", "verification")},
+         {k: result.get(k) for k in
+         ("sources", "citations", "confidence", "context_sufficient", "verification")},
     )
     if conv["title"] == "New chat":
         memory.set_title(conv_id, question[:60])
@@ -504,6 +520,35 @@ def doc_revoke(doc_id: str, username: str, user: dict = Depends(auth.current_use
     if not target or not access.revoke(doc_id, target["id"]):
         raise HTTPException(status_code=404, detail="Permission not found.")
     return {"permissions": access.list_permissions(doc_id)}
+
+@app.get("/documents/{doc_id}/info")
+def doc_info(doc_id: str, user: dict = Depends(auth.current_user)):
+    _require_access(user, doc_id, ("owner", "admin", "write", "read"))
+    doc = access.get_document(doc_id)
+    return {
+        "id": doc_id,
+        "filename": doc["filename"],
+        "chunks": doc["chunks"],
+        "metadata": access.get_metadata(doc_id),
+    }
+
+
+@app.post("/documents/{doc_id}/extract")
+def doc_extract(doc_id: str, user: dict = Depends(auth.current_user)):
+    """LLM key-information extraction (one Groq call); cached in document metadata."""
+    _require_access(user, doc_id, ("owner", "admin", "write", "read"))
+    try:
+        extracted = rag_engine.extract_structured_info(doc_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"LLM request failed: {e}")
+    meta = access.get_metadata(doc_id)
+    meta["extracted"] = extracted
+    access.set_metadata(doc_id, meta)
+    return {"extracted": extracted}
 
 
 # ---------------------------------------------------------------------------
