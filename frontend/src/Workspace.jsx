@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, readError } from "./api.js";
 import AdminPanel from "./AdminPanel.jsx";
 import ShareDialog from "./ShareDialog.jsx";
+import DocInfoDialog from "./DocInfoDialog.jsx";
 
 const canDelete = (d) => ["owner", "admin", "write"].includes(d.access);
 const canShare = (d) => ["owner", "admin"].includes(d.access);
@@ -42,6 +43,7 @@ export default function Workspace({ user, onLogout }) {
 
   // Dialogs
   const [shareDoc, setShareDoc] = useState(null);
+  const [infoDoc, setInfoDoc] = useState(null);
   const [showAdmin, setShowAdmin] = useState(false);
 
   const fileInputRef = useRef(null);
@@ -91,10 +93,17 @@ export default function Workspace({ user, onLogout }) {
 
       const parts = [];
       if (indexed.length) parts.push(`Indexed ${indexed.length} file(s).`);
+      const warns = indexed.flatMap((i) =>
+        (i.warnings || []).map((w) => `${i.filename}: ${w}`)
+      );
+      parts.push(...warns);
       if (errors.length) {
         parts.push(errors.map((e) => `${e.filename}: ${e.error}`).join("\n"));
       }
-      setNotice({ type: errors.length ? "error" : "ok", text: parts.join("\n") });
+      setNotice({
+        type: errors.length || warns.length ? "error" : "ok",
+        text: parts.join("\n"),
+      });
       await loadDocuments();
     } catch (e) {
       setNotice({ type: "error", text: e.message });
@@ -166,6 +175,8 @@ export default function Workspace({ user, onLogout }) {
           confidence: m.confidence,
           context_sufficient: m.context_sufficient,
           verification: m.verification,
+          sources: m.sources,
+          citations: m.citations,
         }))
       );
     } catch (e) {
@@ -268,6 +279,8 @@ export default function Workspace({ user, onLogout }) {
           confidence: data.confidence,
           context_sufficient: data.context_sufficient,
           verification: data.verification,
+          sources: data.sources,
+          citations: data.citations,
         },
       ]);
       loadConversations();
@@ -359,7 +372,7 @@ export default function Workspace({ user, onLogout }) {
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".pdf,.docx,.txt"
+            accept=".pdf,.docx,.txt,.png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp"
             hidden
             onChange={(e) => uploadFiles(e.target.files)}
           />
@@ -368,7 +381,7 @@ export default function Workspace({ user, onLogout }) {
           ) : (
             <>
               <strong>Click or drop files</strong>
-              <small>.pdf, .docx, .txt</small>
+              <small>.pdf, .docx, .txt, images (OCR)</small>
             </>
           )}
         </div>
@@ -558,9 +571,19 @@ export default function Workspace({ user, onLogout }) {
                 </span>
                 <small>
                   {d.chunks} chunks
+                  {d.page_count ? ` · ${d.page_count} pages` : ""}
+                  {d.ocr_pages ? ` · ${d.ocr_pages} OCR` : ""}
+                  {d.table_count ? ` · ${d.table_count} tables` : ""}
                   {d.access !== "owner" && ` · ${d.owner} (${d.access})`}
                 </small>
               </div>
+              <button
+                className="icon-btn share"
+                title="Document info"
+                onClick={() => setInfoDoc(d)}
+              >
+                ⓘ
+              </button>
               {canShare(d) && (
                 <button
                   className="icon-btn share"
@@ -593,12 +616,16 @@ export default function Workspace({ user, onLogout }) {
             <div key={i} className={`msg ${m.role} ${m.error ? "error" : ""}`}>
               <div className="bubble">
                 <p>{m.text}</p>
-                {m.sources?.length > 0 && (
+                {(m.citations?.length > 0 || m.sources?.length > 0) && (
                   <div className="sources">
                     <small>Sources:</small>
-                    {m.sources.map((s) => (
-                      <span key={s} className="badge">
-                        {s}
+                    {(m.citations?.length
+                      ? m.citations
+                      : m.sources.map((s) => ({ source: s, pages: [] }))
+                    ).map((c) => (
+                      <span key={c.source} className="badge">
+                        {c.source}
+                        {c.pages?.length > 0 && ` · p. ${c.pages.join(", ")}`}
                       </span>
                     ))}
                   </div>
@@ -653,6 +680,7 @@ export default function Workspace({ user, onLogout }) {
 
       {shareDoc && <ShareDialog doc={shareDoc} onClose={() => setShareDoc(null)} />}
       {showAdmin && <AdminPanel me={user} onClose={() => setShowAdmin(false)} />}
+      {infoDoc && <DocInfoDialog doc={infoDoc} onClose={() => setInfoDoc(null)} />}
     </div>
   );
 }
